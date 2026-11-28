@@ -535,7 +535,6 @@ function usePackBlocks({ mix, view, note }: { mix: PackMix; view?: MixView; note
   const play = view && view.any > 0 ? (
     <div className="players">
       <div className="kv"><span className="k">Main pool draw price</span><span>{eth(view.drawPrice, 5)} ETH</span></div>
-      <div className="kv"><span className="k">A picked pack pays</span><span>{view.sizes.map((u) => eth(view.backing(u), 4)).join(' · ')} ETH</span></div>
     </div>
   ) : null;
   const grid = (
