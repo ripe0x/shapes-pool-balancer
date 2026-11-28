@@ -107,8 +107,8 @@ export function Home({ hasPools, onNew, onList, onMain }: { hasPools: boolean; o
           <span className="eyebrow">For depositors</span>
           <h1 className="title">Main pool</h1>
           <p className="lead">{VAULT
-            ? "Earn on FWA's main pool. Your ETH builds Shape packs and lists them. Deposit with other holders, or run your own manager."
-            : "Earn on FWA's main pool. Your ETH builds Shape packs and lists them in your own manager."}</p>
+            ? "Your ETH builds Shape packs and lists them on FWA's main pool. Deposit with other holders, or run your own manager."
+            : "Your ETH builds Shape packs, and your own manager lists them on FWA's main pool."}</p>
           <div className="acts">
             {VAULT && <button className="btn big" onClick={() => onMain('vault')}>Deposit in the shared vault</button>}
             {MANAGER_FACTORY && (VAULT
@@ -179,7 +179,7 @@ function Compare({ v, hasManager, setTab }: { v?: Vault; hasManager: boolean; se
   return (
     <main className="page mp-overview">
       <div className="intro">
-        <h1 className="title">Earn on FWA's main pool</h1>
+        <h1 className="title">FWA's main pool</h1>
         <p className="lead">Your ETH builds 0.06 ETH Shape packs and lists them on the main pool with ETH backing. When a buyer keeps a pack, the backing comes back and a new pack is built. When a buyer bids instead, the pack comes back and is listed again.</p>
         <a className="disclose" href="#how-main">How the main pool works ▾</a>
       </div>
@@ -349,7 +349,7 @@ function VaultPage({ vault, me }: { vault: ReturnType<typeof useVault>; me?: Add
               <div className="kv"><span className="k">Last checkpoint block</span><span>{v.lastCheckpoint ? v.lastCheckpoint.block.toString() : 'None yet'}</span></div>
               <div className="kv"><span className="k">Next checkpoint window</span><span>{nextWindow(v)}</span></div>
               <div className="kv"><span className="k">Keeper pay since the last checkpoint</span><span>{eth(v.keeperPaySince, 5)} ETH</span></div>
-              <div className="kv"><span className="k">Token rewards claimed and burned</span><span>{eth(v.tokensBurned, 2)} FWA · valued at 0</span></div>
+              <div className="kv"><span className="k">FWA token rewards burned, not paid out</span><span>{eth(v.tokensBurned, 2)} FWA</span></div>
             </div>
           )}
         </section>
@@ -602,7 +602,7 @@ function PackDesigner({ style, mix, view, onChange }: { style?: PackStyle; mix: 
               const b = view && mix[u] ? view.backing(u) : undefined;
               return (
                 <div className="mixrow" key={u}>
-                  <div><div className="t">{sizeLabel(u)}</div>{b !== undefined && <div className="s">Each {oneIn(view!.each[u])} draws · {(Number(b) / Number(view!.drawPrice)).toFixed(1)}× the draw</div>}</div>
+                  <div><div className="t">{sizeLabel(u)}</div>{b !== undefined && <div className="s">Each {oneIn(view!.each[u])} draws</div>}</div>
                   <div className="stepper end">
                     <button aria-label={`One fewer ${sizeLabel(u)}`} disabled={!mix[u]} onClick={() => setCountAt(u, (mix[u] ?? 0) - 1)}>−</button>
                     <output aria-live="polite">{mix[u] ?? 0}</output>
@@ -771,7 +771,8 @@ function CreateManager({ me, onCreated }: { me?: Address; onCreated: () => void 
             <div className="sub"><span>Pack Shapes</span><span>{eth(parts.principal, 5)}</span></div>
             <div className="sub"><span>Pack backing</span><span>{eth(parts.backing, 5)}</span></div>
             <div className="sub"><span>Shapes mint fees</span><span>{eth(parts.mint, 5)}</span></div>
-            <div className="sub"><span>Listing budget and reserve</span><span>{eth(value! - parts.principal - parts.backing - parts.mint, 5)}</span></div>
+            <div className="sub"><span>Keeper pay to build and list</span><span>{eth(value! - parts.principal - parts.backing - parts.mint - MANAGER_PARAMS.reserve, 5)}</span></div>
+            <div className="sub"><span>Operating reserve</span><span>{eth(MANAGER_PARAMS.reserve, 5)}</span></div>
           </>}
           <div className="row2"><span className="k">Factory fee</span><span>None</span></div>
         </div>
@@ -934,7 +935,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
             <div className="kv"><span className="k">Kept by buyers, then rebuilt</span><span>{m.keeps}</span></div>
             <div className="kv"><span className="k">Bid back, then relisted</span><span>{m.bids}</span></div>
             <div className="kv"><span className="k">Paid to keepers</span><span>{signedEth(-m.keeperPay)} ETH</span></div>
-            <div className="kv"><span className="k">Token rewards claimed and burned</span><span>{eth(m.tokensBurned, 2)} FWA</span></div>
+            <div className="kv"><span className="k">FWA token rewards burned, not paid out</span><span>{eth(m.tokensBurned, 2)} FWA</span></div>
           </div>
           <p className="foot">Through block {m.blockNumber.toLocaleString()}. Leaves out deposits and withdrawals.</p>
         </div>
@@ -980,7 +981,12 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
             <div className="kv"><span className="k">Not in packs</span><span>{eth(m.balance, 5)} ETH</span></div>
             <div className="kv"><span className="k">In listed packs</span><span>{eth(m.book.inListed, 5)} ETH</span></div>
             <div className="kv sum"><span className="k">Total available to withdraw</span><span>{eth(m.balance, 5)} ETH</span></div>
+            {needed !== undefined && m.balance > 0n && <>
+              <div className="kv"><span className="k">Set aside for your packs and reserve</span><span>{eth(m.balance < needed ? m.balance : needed, 5)} ETH</span></div>
+              <div className="kv"><span className="k">Spare</span><span>{eth(m.balance > needed ? m.balance - needed : 0n, 5)} ETH</span></div>
+            </>}
           </div>
+          {needed !== undefined && m.balance > needed && <p className="foot">Withdrawing more than the spare leaves the manager short of its packs and keeper reserve.</p>}
           {owner && <div className="acts">
             <button className="btn" disabled={!!tx.busy || m.balance === 0n} onClick={() => tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, m.balance] })])}>Withdraw {eth(m.balance, 5)} ETH</button>
             <button className="link" disabled={m.balance === 0n} onClick={() => start('claim')}>Other amount</button>
@@ -1117,9 +1123,9 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           <SRow label="Backing" value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`} />
           <SRow label="Operating reserve" value={`${eth(m.params.reserve, 5)} ETH`} />
           <SRow label="Pack sizes allowed" value={`${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
-          <SRow label="Keeper budget" value={budget(m.params.routineCap, m.params.routineRate, m.budget)} />
-          <SRow label="Gas ceiling" value={`${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei`} />
-          <SRow label="Minimum edge" value={`${(m.params.minEdgeBps / 100).toFixed(2)}%`} />
+          <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily." value={budget(m.params.routineCap, m.params.routineRate, m.budget)} />
+          <SRow label="Gas ceiling" desc="Keepers are paid at most this gas price. Above it, routine work waits." value={`${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei`} />
+          <SRow label="Minimum edge" desc="New packs are listed only while FWA's terms give at least this margin on a pick." value={`${(m.params.minEdgeBps / 100).toFixed(2)}%`} />
           <SRow label="Shapes mint fee now" value={`${eth(m.mintFee, 6)} ETH a Shape`} />
         </>)}
       </section>
