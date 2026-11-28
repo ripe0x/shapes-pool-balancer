@@ -65,7 +65,7 @@ const POSITION_UPDATED = parseAbiItem('event PositionUpdated(uint256 indexed lis
 const CASH_RECEIPT = parseAbiItem('event CashReceipt(uint256 indexed listingId, uint8 outcome, uint256 amount)');
 const CHECKPOINT = parseAbiItem('event Checkpoint(uint256 indexed epoch, uint256 nav, uint256 supply, uint256 filledShares, uint256 paid, uint256 distributed)');
 const WITHDRAWN = parseAbiItem('event Withdrawn(address indexed to, uint256 amount)');
-const MANAGER_CREATED = parseAbiItem('event ManagerCreated(address indexed manager, address indexed owner, uint256 indexed index, uint256 funding)');
+export const MANAGER_CREATED = parseAbiItem('event ManagerCreated(address indexed manager, address indexed owner, uint256 indexed index, uint256 funding)');
 const OWNERSHIP_TRANSFERRED = parseAbiItem('event OwnershipTransferred(address indexed oldOwner, address indexed newOwner)');
 const claimedAbi = parseAbi(['event Claimed(address indexed holder, uint256 amount)']);
 
@@ -232,7 +232,7 @@ export async function readManager(pub: Pub, manager: Address) {
   const keeps = named(logs, 'CashReceipt').map((l) => argsOf<{ listingId: bigint; outcome: number }>(l)).filter((a) => a.outcome === 1).map((a) => a.listingId);
   const total = (name: string) => named(logs, name).reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
   return {
-    manager, owner, blockNumber, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held, exit,
+    manager, owner, blockNumber, baseFee: block.baseFeePerGas ?? 0n, chainTime: Number(block.timestamp), deploymentBlock, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held, exit,
     ...outcomes(updates, keeps), keeperPay: total('KeeperPaid'), tokensBurned: total('TokensBurned'), withdrawn: total('Withdrawn'),
   };
 }

@@ -15,7 +15,7 @@ import {
   type PackMix, type PackStyle,
 } from '../../shared/manager-design';
 import {
-  MAIN_POOL_OPEN, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
+  MAIN_POOL_OPEN, MANAGER_CREATED, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
   depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
 } from './main-pool';
@@ -844,6 +844,7 @@ function ManagerPage({ manager, v, me, count, index, setIndex }: { manager: Addr
       </div>
       <ManagerStatus m={m} cost={cost} />
       <TxLine tx={tx} />
+      {tab === 'overview' && <ManagerSetup m={m} manager={manager} owner={owner} tx={tx} setTab={setTab} />}
       {error && <p className="txline bad">{error}</p>}
       {!owner && <p className="txline">You are not the manager's owner. Changes need the owner's wallet.</p>}
       {tab === 'overview' && <ManagerOverview m={m} manager={manager} me={me} owner={owner} tx={tx} setTab={setTab} />}
@@ -874,6 +875,72 @@ function useTargetFunding(m: LiveManager) {
   const needed = build === undefined ? undefined : build + m.params.reserve;
   const short = needed !== undefined && needed > m.balance ? needed - m.balance : 0n;
   return { target, toBuild, missing: sizesOf(toBuild).reduce((t, u) => t + toBuild[u], 0), needed, short };
+}
+
+/** After creation, until the target is first fully listed and before any pick: what happens next, as the community
+ *  pool's setup panel. Keepers build; the app does not, since build backings follow keeper-side proposal rules. */
+function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manager: Address; owner: boolean; tx: ManagerTx; setTab: (t: ManagerTab) => void }) {
+  const pub = usePublicClient();
+  const [created, setCreated] = useState<{ hash: `0x${string}`; at: number }>();  // at: block time, seconds
+  const { target, short: short_ } = useTargetFunding(m);
+  const total = packCount(target);
+  const listed = m.book.listed;
+  const show = !m.exiting && total > 0 && listed < total && m.keeps === 0 && m.bids === 0;
+  useEffect(() => {
+    if (!show || !pub || !MANAGER_FACTORY) return;
+    let live = true;
+    Promise.all([
+      pub.getLogs({ address: MANAGER_FACTORY, event: MANAGER_CREATED, args: { manager }, fromBlock: m.deploymentBlock, toBlock: m.deploymentBlock }),
+      pub.getBlock({ blockNumber: m.deploymentBlock }),
+    ]).then(([logs, block]) => live && logs[0] && setCreated({ hash: logs[0].transactionHash!, at: Number(block.timestamp) })).catch(() => undefined);
+    return () => { live = false; };
+  }, [pub, manager, m.deploymentBlock, show]);
+  if (!show) return null;
+  const minutes = created ? Math.max(0, Math.floor((m.chainTime - created.at) / 60)) : undefined;
+  const gasHigh = m.baseFee > m.params.gasCeiling;
+  const stalled = short_ > 0n;
+  const waiting = m.listingPaused ? 'Listing is paused in Settings.'
+    : !m.edge[2] ? "FWA's terms don't allow new packs right now. The keeper builds them once they do."
+      : gasHigh ? `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above your ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Building resumes when gas falls.`
+        : undefined;
+  const working = !stalled && !waiting;
+  const url = created && chain.id === 1 ? `https://etherscan.io/tx/${created.hash}` : undefined;
+  const deposit = () => tx.send(`Add ${eth(short_, 5)} ETH`, [() => tx.transfer(manager, short_)]);
+  return <section className="setup">
+    <div>
+      <div className="ph">
+        <h2 className="page-t">Your manager is created</h2>
+        <span className={`cnt${stalled ? ' error' : ''}`}>{stalled ? 'Stopped at step 2' : 'Step 2 of 3'}</span>
+      </div>
+      <p className="pd">It holds your {eth(m.balance, 5)} ETH. Next, a keeper mints Shapes into your packs and lists them on FWA's main pool. Draws can pick your packs once they're listed.</p>
+      <div className={`pbar${stalled ? ' bad' : working ? ' active' : ''}`}><i style={{ width: `${Math.round(((1 + listed / total) / 3) * 100)}%` }} /></div>
+      <ol className="psteps setup-steps">
+        <li className="ps pend done"><span className="mk">✓</span><span className="lb">Manager created</span>
+          <span className="pst">Block {m.deploymentBlock.toLocaleString()}{created && <> · {url ? <a href={url} target="_blank" rel="noreferrer">{short(created.hash)} ↗</a> : short(created.hash)}</>}</span></li>
+        <li className={`ps pend ${stalled ? 'failed' : 'submitted'}`}>
+          <span className="mk">{stalled ? '✕' : '●'}</span>
+          <div>
+            <span className="lb">Building and listing your packs</span>
+            <div className={`pbar sm${working ? ' active' : ''}`}><i style={{ width: `${Math.round((listed / total) * 100)}%` }} /></div>
+            {stalled
+              ? <><span className="sb error">Needs {eth(short_, 5)} ETH more to build every pack in your target.</span>
+                {owner && <button className="btn" style={{ marginTop: 10 }} disabled={!!tx.busy} onClick={deposit}>{tx.busy ? 'Sending…' : `Add ${eth(short_, 5)} ETH`}</button>}</>
+              : <span className="sb">{waiting ?? <>A keeper builds and lists them, paid from the ETH you deposited. A new manager's first run catches up on recent FWA history, so this usually takes a few minutes.{minutes !== undefined && minutes >= 30 && ' Taking longer than usual. Your ETH stays in the manager and you can withdraw it any time.'}</>}</span>}
+          </div>
+          <span className="pst">{listed} of {total}</span>
+        </li>
+        <li className="ps pend next"><span className="mk">○</span><span className="lb">Listed on FWA</span><span className="pst">Automatic, once built</span></li>
+      </ol>
+    </div>
+    <div className="setup-side">
+      <span className="lbl">WHILE YOU WAIT</span>
+      {minutes !== undefined && <p className="note">Created {minutes < 1 ? 'just now' : `${minutes} minute${minutes === 1 ? '' : 's'} ago`}.</p>}
+      <div className="setup-links">
+        <button className="link quiet" onClick={() => setTab('packs')}><span>Change your packs</span><span>Packs →</span></button>
+        <button className="link quiet" onClick={() => setTab('settings')}><span>Pause or exit</span><span>Settings →</span></button>
+      </div>
+    </div>
+  </section>;
 }
 
 /** The status line, with the target's funding once it is quoted. */
