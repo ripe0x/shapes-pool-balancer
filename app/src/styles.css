@@ -555,6 +555,7 @@ input[type="range"]::-moz-range-progress { height: 2px; background: var(--ink); 
 .st .obtn { height: auto; padding: 8px 16px; background: transparent; color: var(--ink); border: 1px solid var(--ink); font-size: 15px; font-weight: 700; cursor: pointer; white-space: nowrap; }
 .st .obtn:disabled { color: var(--ink-4); border-color: var(--ink-4); cursor: not-allowed; }
 .st .obtn.danger { color: var(--error); border-color: var(--error); }
+.st .obtn.danger:disabled { color: var(--ink-4); border-color: var(--ink-4); }
 .st .ulink { background: none; border: 0; padding: 0; font-size: 15px; color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .st .seg { margin: 0; }
 .st .seg button { font-size: 15px; height: 38px; padding: 0 12px; white-space: nowrap; }

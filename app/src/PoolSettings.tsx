@@ -14,6 +14,8 @@ import type { TransactionStep } from './tx';
 type Pub = NonNullable<ReturnType<typeof usePublicClient>>;
 // Method syntax: useTx's write is an overloaded wagmi mutation, compared bivariantly.
 type Tx = { busy?: string; send(label: string, steps: TransactionStep[]): Promise<boolean>; write(params: Record<string, unknown>): Promise<Hash> };
+/** The clicked button's text while its transaction is in the wallet or confirming. */
+const sending = (tx: Tx, label: string, text: string) => (tx.busy?.startsWith(label) ? 'Sending…' : text);
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 
@@ -51,7 +53,7 @@ export function SRow({ label, desc, meta, value, children, wide }: { label: Reac
 }
 
 /** Automatic pauses: the fill gate (Low prizes) and the unsettled-draw backlog. Legacy pools have both fixed. */
-export function AutomaticPauses({ d, tx }: { d: { balancer: Address; target: bigint; fillGateBps: number; backlogThreshold: number; legacy?: LegacyFactory }; tx: Tx }) {
+export function AutomaticPauses({ d, tx }: { d: { balancer: Address; target: bigint; fillGateBps: number; backlogThreshold: number; retired?: boolean; legacy?: LegacyFactory }; tx: Tx }) {
   const [gate, setGate] = useState(String(d.fillGateBps / 100));
   const [backlog, setBacklog] = useState(String(d.backlogThreshold));
   const gateBps = Math.round(Number(gate) * 100);
@@ -75,14 +77,14 @@ export function AutomaticPauses({ d, tx }: { d: { balancer: Address; target: big
       meta={<>{d.target !== 0n && gateOk && `With the full target listed, this pauses at ${pausesAt(gateBps)}${gateBps !== d.fillGateBps ? ` (now ${pausesAt(d.fillGateBps)})` : ''}. `}Default {FILL_GATE_DEFAULT_BPS / 100}%.</>}>
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         <div className="field"><input aria-label="Low prizes, % of target" type="number" min="0" max="100" step="0.01" value={gate} onChange={(e) => setGate(e.target.value)} /><span className="u">%</span></div>
-        <button className="obtn" disabled={!!tx.busy || !gateOk || gateBps === d.fillGateBps} onClick={() => set('Change low prizes pause', 'setFillGateBps', gateBps)}>Apply</button>
+        <button className="obtn" disabled={!!tx.busy || d.retired || !gateOk || gateBps === d.fillGateBps} onClick={() => set('Change low prizes pause', 'setFillGateBps', gateBps)}>{sending(tx, 'Change low prizes pause', 'Apply')}</button>
       </div>
       {!gateOk && <span className="err">Enter 0% to 100%.</span>}
     </SRow>
     <SRow label="Draws waiting to settle" desc={waitDesc(backlogOk ? backlogN : d.backlogThreshold)} value={String(d.backlogThreshold)} meta={`Default ${BACKLOG_DEFAULT}.`}>
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         <div className="field"><input aria-label="Draws waiting to settle" type="number" min="1" max="65535" step="1" value={backlog} onChange={(e) => setBacklog(e.target.value)} /></div>
-        <button className="obtn" disabled={!!tx.busy || !backlogOk || backlogN === d.backlogThreshold} onClick={() => set('Change draws waiting to settle', 'setBacklogThreshold', backlogN)}>Apply</button>
+        <button className="obtn" disabled={!!tx.busy || d.retired || !backlogOk || backlogN === d.backlogThreshold} onClick={() => set('Change draws waiting to settle', 'setBacklogThreshold', backlogN)}>{sending(tx, 'Change draws waiting to settle', 'Apply')}</button>
       </div>
       {!backlogOk && <span className="err">Enter a whole number from 1 to 65,535.</span>}
     </SRow>
@@ -109,17 +111,17 @@ export function LegacyKeeperPay({ d, tx }: { d: { balancer: Address; keeperPolic
     <div className="kv"><span className="k">Pay keepers</span><span>{d.paidUpkeepEnabled ? 'On' : 'Off'}</span></div>
     <div className="kv"><span className="k">Policy payment ceiling</span><span>{Number(formatEther(d.policyMaxReward)).toFixed(5)} ETH</span></div>
     <div className="row" style={{ gap: 16, marginTop: 16 }}>
-      {d.paidUpkeepEnabled && <button className="obtn" disabled={!!tx.busy} onClick={() => write('Turn off keeper pay', 'setPaidUpkeepEnabled', [false])}>Turn off keeper pay</button>}
+      {d.paidUpkeepEnabled && <button className="obtn" disabled={!!tx.busy} onClick={() => write('Turn off keeper pay', 'setPaidUpkeepEnabled', [false])}>{sending(tx, 'Turn off keeper pay', 'Turn off keeper pay')}</button>}
     </div>
     <label htmlFor="legacy-policy" className="ctl" style={{ display: 'block', marginTop: 24 }}>Replacement policy address</label>
     <input id="legacy-policy" className="input" value={candidate} onChange={(e) => setCandidate(e.target.value)} spellCheck={false} autoComplete="off" style={{ width: '100%' }} />
-    <button className="btn" style={{ marginTop: 16 }} disabled={!!tx.busy || !valid} onClick={() => write('Propose keeper policy', 'proposeKeeperPolicy', [candidate])}>Propose policy · 2 day delay</button>
+    <button className="btn" style={{ marginTop: 16 }} disabled={!!tx.busy || !valid} onClick={() => write('Propose keeper policy', 'proposeKeeperPolicy', [candidate])}>{sending(tx, 'Propose keeper policy', 'Propose policy · 2 day delay')}</button>
     {proposed && <div style={{ marginTop: 20 }}>
       <div className="kv"><span className="k">Pending policy</span><span title={pending.policy}>{short(pending.policy)}</span></div>
       <div className="kv"><span className="k">Activation time</span><time dateTime={new Date(Number(pending.at) * 1000).toISOString()}>{new Date(Number(pending.at) * 1000).toLocaleString()}</time></div>
       <div className="row" style={{ gap: 16, marginTop: 12 }}>
-        <button className="btn sec" disabled={!!tx.busy} onClick={() => write('Cancel keeper policy', 'cancelKeeperPolicy')}>Cancel proposal</button>
-        <button className="btn" disabled={!!tx.busy || d.chainTimestamp < pending.at} onClick={() => write('Activate keeper policy', 'activateKeeperPolicy')}>Activate policy</button>
+        <button className="btn sec" disabled={!!tx.busy} onClick={() => write('Cancel keeper policy', 'cancelKeeperPolicy')}>{sending(tx, 'Cancel keeper policy', 'Cancel proposal')}</button>
+        <button className="btn" disabled={!!tx.busy || d.chainTimestamp < pending.at} onClick={() => write('Activate keeper policy', 'activateKeeperPolicy')}>{sending(tx, 'Activate keeper policy', 'Activate policy')}</button>
       </div>
     </div>}
     <p className="note" style={{ marginTop: 12 }}>Legacy pools change policy after a two-day wait. Turning keeper pay back on uses the same proposal.</p>
@@ -228,8 +230,8 @@ export function Maintenance({ d, tx }: { d: KeeperView; tx: Tx }) {
       value={d.paidUpkeepEnabled ? 'On' : 'Off'}
       meta={enableNeed > 0n && <span className="error">Turning it on needs {formatEther(enableNeed)} more operating ETH first.</span>}>
       {d.paidUpkeepEnabled
-        ? <button className="obtn" disabled={!!tx.busy} onClick={() => write('Turn off keeper pay', 'setPaidUpkeepEnabled', [false])}>Turn off</button>
-        : <button className="obtn" disabled={!!tx.busy || enableNeed > 0n} onClick={() => write('Turn on keeper pay', 'setPaidUpkeepEnabled', [true])}>Turn on</button>}
+        ? <button className="obtn" disabled={!!tx.busy} onClick={() => write('Turn off keeper pay', 'setPaidUpkeepEnabled', [false])}>{sending(tx, 'Turn off keeper pay', 'Turn off')}</button>
+        : <button className="obtn" disabled={!!tx.busy || enableNeed > 0n} onClick={() => write('Turn on keeper pay', 'setPaidUpkeepEnabled', [true])}>{sending(tx, 'Turn on keeper pay', 'Turn on')}</button>}
       {deposit(enableNeed)}
     </SRow>
     <SRow label="Who can run it" desc="Set by the factory for every pool." value={d.keepersRestricted ? 'Approved keepers only' : 'Anyone'} />
@@ -264,7 +266,7 @@ export function Maintenance({ d, tx }: { d: KeeperView; tx: Tx }) {
       {deposit(d.paidUpkeepEnabled && k.current.shortfall > 0n ? k.current.shortfall : followNeed)}
     </SRow>
     <SRow label="Run maintenance now" desc="Unpaid, from your wallet. Use it when a keeper hasn't.">
-      <button className="obtn" disabled={!!tx.busy} onClick={() => write('Run maintenance', 'performUpkeepUnpaid')}>Run maintenance</button>
+      <button className="obtn" disabled={!!tx.busy} onClick={() => write('Run maintenance', 'performUpkeepUnpaid')}>{sending(tx, 'Run maintenance', 'Run maintenance')}</button>
     </SRow>
   </>;
 }
@@ -327,7 +329,7 @@ function SpendingLimitForm({ k, tx, write }: { k: Keeper; tx: Tx } & Pick<Writer
     <div className="field" style={{ width: 220 }}><input id="bucket-refill" inputMode="decimal" value={perDay} onChange={(e) => setPerDay(e.target.value)} /><span className="u">ETH / DAY</span></div>
     {ok && refillPerDay(refill!) !== dayWei && <p className="note" style={{ marginTop: 8 }}>Stored as {refill!.toString()} wei per second: {formatEther(refillPerDay(refill!))} ETH per day.</p>}
     {!ok && <p className="err" style={{ marginTop: 8 }}>Enter amounts in ETH.</p>}
-    <button className="obtn" style={{ marginTop: 16 }} disabled={!!tx.busy || !changed} onClick={() => write('Change spending limit', 'setKeeperBucket', [capWei, refill])}>Apply</button>
+    <button className="obtn" style={{ marginTop: 16 }} disabled={!!tx.busy || !changed} onClick={() => write('Change spending limit', 'setKeeperBucket', [capWei, refill])}>{sending(tx, 'Change spending limit', 'Apply')}</button>
     <p className="note" style={{ marginTop: 12 }}>A change first adds the time since the last update at the old rate, keeps spent allowance spent and lowers the available allowance to a lower cap. A higher cap adds no allowance. The new rate applies from the change.</p>
   </div>;
 }
