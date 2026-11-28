@@ -448,8 +448,11 @@ const PACK_STYLE_TILES: { key: PackStyle; label: string; hint: string }[] = [
 ];
 const DEFAULT_PACKS = 3;
 
-/** One pack's cost per size from PackManagerFactory.preview at current gas and mint fee: its Shapes, backing, mint fees,
- *  and in `total` also its build pay (opening cash less the reserve). Undefined until read. */
+/** One pack's cost per size from PackManagerFactory.preview at the gas ceiling and the current mint fee: its Shapes,
+ *  backing, mint fees, and in `total` also its build pay (opening cash less the reserve). Undefined until read.
+ *  preview prices pay at min(block.basefee + maxTip, gasCeiling), and public RPCs run eth_call with basefee 0, so the
+ *  live quote omits basefee and underfunds the build. With maxTip = gasCeiling it is the ceiling on every node: the
+ *  most routine keeper pay can cost. preview ignores maxTip otherwise, and its config hash is not used here. */
 type PackCost = { principal: bigint; backing: bigint; mint: bigint; total: bigint };
 function usePackCosts(sizes: number[], params: object = MANAGER_PARAMS) {
   const pub = usePublicClient();
@@ -459,8 +462,9 @@ function usePackCosts(sizes: number[], params: object = MANAGER_PARAMS) {
     if (!pub || !MANAGER_FACTORY || !sizes.length) return;
     let live = true;
     Promise.all(sizes.map(async (u) => {
+      const p = params as typeof MANAGER_PARAMS;
       const [, principal, backing, mint, openingCash] = await pub.readContract({ address: MANAGER_FACTORY!, abi: packManagerFactoryAbi, functionName: 'preview',
-        args: [{ ...(params as typeof MANAGER_PARAMS), packUnitsMask: 1n << BigInt(u) }] });
+        args: [{ ...p, maxTip: p.gasCeiling, packUnitsMask: 1n << BigInt(u) }] });
       return [u, { principal, backing, mint, total: openingCash - (params as typeof MANAGER_PARAMS).reserve }] as const;
     })).then((rows) => live && setCosts({ key, perPack: Object.fromEntries(rows) }),
       (e) => live && setCosts({ key, perPack: {}, error: explain(e) }));
@@ -672,7 +676,7 @@ function ManagerDesign({ fresh, style, mix, onChange, onReset, view, note, error
         </div>
         <div className="mobile-only" style={{ marginTop: 40 }}>{blocks.pay}{blocks.play}{blocks.grid}</div>
         <div className="dsec">
-          {secHead('02', fresh ? 'Before you create' : 'Before you save', 'Costs are quoted at current gas and mint fees. If either rises, packs need more ETH and are built in stages.')}
+          {secHead('02', fresh ? 'Before you create' : 'Before you save', 'Keeper gas is quoted at the manager\'s gas ceiling and Shapes at today\'s mint fee. If the mint fee rises, packs need more ETH and are built in stages.')}
           <div className="sec-body">
             {!fresh && <p className="note">Lower counts stop new builds of that size. Packs already listed stay listed.</p>}
             <p className="note">The operating reserve of {eth(MANAGER_PARAMS.reserve, 5)} ETH stays in the manager to pay keepers.</p>
