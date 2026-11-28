@@ -499,6 +499,14 @@ function listingMode(d: D) {
  *  Prizes awaiting FWA delivery are excluded; they come back through recovery once refunded. */
 const reclaimable = (d: D) => d.listings.filter((l) => (l.kind === 1 || l.kind === 2) && (isSelectable(l) || isStaged(l)));
 
+/** Operating ETH a closed pool still needs before `open` passes its ReserveNotFunded check; 0 when open or retired. */
+function openingShortfallOf(d: D) {
+  if (d.enabled || d.retired) return 0n;
+  const fund = operatingCash(d.balance, d.creatorCredit, d.profitAccounting, d.creatorFeeAccounting);
+  const opening = requiredReserveAt(unpackPlan(d.target), d.activeShapes, d.mintFeeCap, d.awaitingUpkeep, d.paidUpkeepEnabled ? d.economics : undefined, d.baseFee);
+  return opening > fund ? opening - fund : 0n;
+}
+
 /** One sentence for the pool's state, and the action or tab that resolves it. */
 function statusLine(d: D): { head: string; body: string; act?: 'upkeep' | 'activate' | 'proof' | 'open' | 'fund' | 'reclaim' | Tab; label?: string } {
   if (d.retired) {
@@ -935,7 +943,7 @@ function PoolView({ balancer, me, tab, setTab, onBack, created }: { balancer: Ad
       {tab === 'overview' && <Overview d={d} tx={tx} isCreator={isCreator} me={me} setTab={setTab} />}
       {tab === 'nfts' && <Nfts d={d} tx={tx} isCreator={isCreator} me={me} setTab={setTab} />}
       {tab === 'mix' && (isCreator ? <Design d={d} tx={tx} mode="pool" me={me} /> : <main className="page"><p className="lead">Only the pool creator can change prices and the mix.</p></main>)}
-      {tab === 'settings' && (isCreator ? <Settings d={d} tx={tx} /> : <main className="page"><p className="lead">Only the pool creator can change settings.</p></main>)}
+      {tab === 'settings' && (isCreator ? <Settings d={d} tx={tx} reclaim={reclaim} /> : <main className="page"><p className="lead">Only the pool creator can change settings.</p></main>)}
     </div>
   );
 }
@@ -2295,8 +2303,7 @@ export function Overview({ d, tx, isCreator, me, setTab }: { d: D; tx: Tx; isCre
   const trimmed = plan.map((n, i) => Math.min(n, actualShapes[i])) as Counts;
   const gone = plan.map((n, i) => (n > actualShapes[i] ? i : -1)).filter((i) => i >= 0);
   const goneLabel = missing === 1 ? `the ${prizeLabel(gone[0])}` : 'the missing prizes';
-  const opening = !d.enabled && !d.retired ? requiredReserveAt(plan, d.activeShapes, d.mintFeeCap, d.awaitingUpkeep, d.paidUpkeepEnabled ? d.economics : undefined, d.baseFee) : 0n;
-  const openingShortfall = opening > fund ? opening - fund : 0n;
+  const openingShortfall = openingShortfallOf(d);
   const reopen = !d.enabled && !d.retired && openingShortfall > 0n;
   const suggestedDeposit = openingShortfall > short_ ? openingShortfall : short_;
   const withdrawals = withdrawalBreakdown(d.creatorCredit, d.surplus, d.profitAccounting, d.creatorFeeAccounting);
@@ -2681,7 +2688,7 @@ const GROUPS = [
   ['general', 'General'], ['pauses', 'Automatic pauses'], ['maintenance', 'Maintenance'], ['handoff', 'Hand off or retire'],
 ] as const;
 
-function Settings({ d, tx }: { d: D; tx: Tx }) {
+function Settings({ d, tx, reclaim }: { d: D; tx: Tx; reclaim: () => Promise<boolean> }) {
   const pub = usePublicClient();
   const B = { address: d.balancer, abi: poolBalancerAbi } as const;
   const [ens, setEns] = useState<{ open: boolean; name: string; forward?: string | null }>({ open: false, name: '' });
@@ -2690,6 +2697,17 @@ function Settings({ d, tx }: { d: D; tx: Tx }) {
   const [confirm, setConfirm] = useState('');
   const [at, setAt] = useState<string>('general');
   const backing = d.activeShapes.reduce((s, n, i) => s + BigInt(n) * DENOMS[i], 0n);
+  const busy = !!tx.busy;
+  // Take everything back runs named steps, so its button shows the live step instead of matching its label.
+  const [reclaiming, setReclaiming] = useState(false);
+  // The clicked button says it is sending; every other button is disabled meanwhile.
+  const sending = (label: string, text: React.ReactNode) => (tx.busy?.startsWith(label) ? 'Sending…' : text);
+  const shortToOpen = openingShortfallOf(d);
+  const settling = d.unsettled > 0n;
+  const closeout = closeoutState(d);
+  const reclaimWhy = d.enabled ? 'Close purchases first.' : closeout === 'settling' ? 'Draws must settle and be reconciled first. Run maintenance.'
+    : closeout === 'unknown' ? 'Checking what remains…' : closeout === 'waiting' ? 'An NFT is awaiting delivery or its winner’s refund.'
+    : closeout === 'empty' ? 'Nothing is left in the pool.' : undefined;
   useEffect(() => {
     if (!ens.name) return;
     let live = true;
@@ -2724,16 +2742,19 @@ function Settings({ d, tx }: { d: D; tx: Tx }) {
       </nav>
       <section>
         {group('general', 'General', 'Whether players can buy draws, and how the pool appears in other apps.', <>
-          <SRow label="Purchases" desc="Closing stops new draws. Draws already bought still settle." value={d.retired ? 'Retired' : d.enabled ? 'Open' : 'Closed'}>
-            {d.enabled
-              ? <button className="obtn" disabled={!!tx.busy} onClick={() => write('Close purchases', 'close')}>Close purchases</button>
-              : <button className="obtn" disabled={!!tx.busy || d.target === 0n || d.retired} onClick={() => write('Open purchases', 'open')}>Open purchases</button>}
+          <SRow label="Purchases" desc="Closing stops new draws. Draws already bought still settle." value={d.retired ? 'Retired' : d.enabled ? 'Open' : 'Closed'}
+            meta={d.retired ? 'Retired pools stay closed.' : !d.enabled && d.target === 0n ? 'Set a prize mix first.' : !d.enabled && shortToOpen > 0n ? `Needs ${ethUp(shortToOpen)} ETH more operating ETH to open.` : undefined}>
+            {d.retired ? null : d.enabled
+              ? <button className="obtn" disabled={busy} onClick={() => write('Close purchases', 'close')}>{sending('Close purchases', 'Close purchases')}</button>
+              : shortToOpen > 0n && d.target !== 0n
+                ? <button className="obtn" disabled={busy} onClick={() => tx.send('Add ETH and open', [() => tx.write({ ...B, functionName: 'depositETH', value: shortToOpen }), () => tx.write({ ...B, functionName: 'open' })])}>{sending('Add ETH and open', `Add ${ethUp(shortToOpen)} ETH and open`)}</button>
+                : <button className="obtn" disabled={busy || d.target === 0n} onClick={() => write('Open purchases', 'open')}>{sending('Open purchases', 'Open purchases')}</button>}
           </SRow>
           {d.curatedRequired !== undefined && (
             <SRow label="When no curated NFT is available" desc="For example after a player wins your last one, until you list another.">
               <div className="seg" role="group" aria-label="When no curated NFT is available">
-                <button aria-pressed={d.curatedRequired} disabled={!!tx.busy} onClick={() => !d.curatedRequired && write('Pause purchases without a curated NFT', 'setCuratedRequired', [true])}>Pause purchases</button>
-                <button aria-pressed={!d.curatedRequired} disabled={!!tx.busy} onClick={() => d.curatedRequired && write('Keep selling Shapes', 'setCuratedRequired', [false])}>Keep selling Shapes</button>
+                <button aria-pressed={d.curatedRequired} disabled={busy || d.retired} onClick={() => !d.curatedRequired && write('Pause purchases without a curated NFT', 'setCuratedRequired', [true])}>Pause purchases</button>
+                <button aria-pressed={!d.curatedRequired} disabled={busy || d.retired} onClick={() => d.curatedRequired && write('Keep selling Shapes', 'setCuratedRequired', [false])}>Keep selling Shapes</button>
               </div>
             </SRow>
           )}
@@ -2742,8 +2763,8 @@ function Settings({ d, tx }: { d: D; tx: Tx }) {
             wide={ens.open && <>
               <div className="row">
                 <div className="field" style={{ flex: 1 }}><input aria-label="ENS name" className="mono" placeholder="name.eth" value={ens.name} onChange={(e) => setEns({ ...ens, name: e.target.value, forward: undefined })} /></div>
-                <button className="obtn" disabled={!!tx.busy || !ens.name} onClick={() => write('Set ENS name', 'setENSName', [ens.name])}>Set name</button>
-                {d.ensName && <button className="obtn" disabled={!!tx.busy} onClick={() => write('Clear ENS name', 'setENSName', [''])}>Clear</button>}
+                <button className="obtn" disabled={busy || !ens.name || ens.name === d.ensName} onClick={() => write('Set ENS name', 'setENSName', [ens.name])}>{sending('Set ENS name', 'Set name')}</button>
+                {d.ensName && <button className="obtn" disabled={busy} onClick={() => write('Clear ENS name', 'setENSName', [''])}>{sending('Clear ENS name', 'Clear')}</button>}
               </div>
               {ens.name && ens.forward !== undefined && (
                 <p className={`note${forwardOk ? '' : ' error'}`} style={{ marginTop: 8 }}>
@@ -2762,7 +2783,7 @@ function Settings({ d, tx }: { d: D; tx: Tx }) {
             <SRow label="Keeper payment policy" desc="Legacy pools propose a policy, wait two days, then activate it."
               wide={<LegacyKeeperPay d={{ ...d, legacy: d.legacy, keeperPolicy: d.keeperPolicy!, recommendedPolicy: d.recommendedPolicy! }} tx={tx} />} />
             <SRow label="Run maintenance now" desc="Unpaid, from your wallet. Use it when a keeper hasn't.">
-              <button className="obtn" disabled={!!tx.busy} onClick={() => tx.send('Run maintenance', [() => tx.write({ address: d.balancer, abi: d.legacy!.poolBalancerAbi, functionName: 'performUpkeepUnpaid' })])}>Run maintenance</button>
+              <button className="obtn" disabled={busy} onClick={() => tx.send('Run maintenance', [() => tx.write({ address: d.balancer, abi: d.legacy!.poolBalancerAbi, functionName: 'performUpkeepUnpaid' })])}>{sending('Run maintenance', 'Run maintenance')}</button>
             </SRow>
           </> : d.keeper ? <Maintenance d={{ ...d, keeper: d.keeper }} tx={tx} /> : <p className="foot">Keeper settings unavailable.</p>)}
         {group('handoff', 'Hand off or retire', 'These affect players, so each asks you to confirm. Listed from least to most final.', <>
@@ -2770,21 +2791,25 @@ function Settings({ d, tx }: { d: D; tx: Tx }) {
             desc={<>Nothing changes until they accept. Earnings not yet withdrawn go with the pool.{d.pendingCreator !== ZERO_ADDR && ` Offered to ${short(d.pendingCreator)}.`}</>}
             wide={step === 'transfer' && <div className="row">
               <div className="field" style={{ flex: 1 }}><input aria-label="New creator address" className="mono" placeholder="0x…" value={next} onChange={(e) => setNext(e.target.value)} /></div>
-              <button className="obtn" disabled={!!tx.busy || !/^0x[0-9a-fA-F]{40}$/.test(next)} onClick={() => tx.send('Offer pool', [() => tx.write({ ...B, functionName: 'transferCreator', args: [next as Address] })])}>Offer pool</button>
+              <button className="obtn" disabled={busy || !/^0x[0-9a-fA-F]{40}$/.test(next) || next.toLowerCase() === d.creator.toLowerCase()} onClick={() => tx.send('Offer pool', [() => tx.write({ ...B, functionName: 'transferCreator', args: [next as Address] })])}>{sending('Offer pool', 'Offer pool')}</button>
             </div>}>
-            <button className="obtn" onClick={() => setStep(step === 'transfer' ? undefined : 'transfer')}>{step === 'transfer' ? 'Cancel' : 'Offer pool'}</button>
+            <button className="obtn" disabled={busy && step !== 'transfer'} onClick={() => setStep(step === 'transfer' ? undefined : 'transfer')}>{step === 'transfer' ? 'Cancel' : 'Offer pool'}</button>
           </SRow>
           <SRow label="Unlist Shapes" desc={`Moves the ${eth(backing, 5)} ETH backing listed Shapes into operating ETH, 20 per transaction, so you can withdraw it.`}
-            meta={d.enabled ? 'Close purchases first.' : undefined}>
-            <button className="obtn" disabled={!!tx.busy || d.enabled || backing === 0n} onClick={() => tx.send('Unlist Shapes', [() => tx.write({ ...B, functionName: 'unlistShapes', args: [d.listings.filter((l) => l.kind === 2 && l.state === 1).slice(0, 20).map((l) => l.id)] })])}>Unlist</button>
+            meta={backing === 0n ? undefined : d.enabled ? 'Close purchases first.' : settling ? 'Draws must settle first. Run maintenance.' : undefined}>
+            <button className="obtn" disabled={busy || d.enabled || settling || backing === 0n} onClick={() => tx.send('Unlist Shapes', [() => tx.write({ ...B, functionName: 'unlistShapes', args: [d.listings.filter((l) => l.kind === 2 && l.state === 1).slice(0, 20).map((l) => l.id)] })])}>{sending('Unlist Shapes', 'Unlist')}</button>
+          </SRow>
+          <SRow label="Take everything back" desc="Withdraws your curated NFTs, unlists and redeems Shapes, collects sales and sends all withdrawable ETH to your wallet. One confirmation per step."
+            meta={reclaimWhy}>
+            <button className="obtn" disabled={busy || !!reclaimWhy} onClick={() => { setReclaiming(true); reclaim().finally(() => setReclaiming(false)); }}>{reclaiming && tx.busy ? `${tx.busy}…` : 'Take everything back'}</button>
           </SRow>
           <SRow label="Retire pool" desc={d.retired ? 'Retired. Withdrawals still work.' : 'Stops sales for good. Withdrawals still work.'}
-            meta={d.retired ? undefined : 'Close purchases first, then type RETIRE to confirm.'}
-            wide={step === 'retire' && <div className="row">
+            meta={d.retired ? undefined : d.enabled ? 'Close purchases first.' : 'Type RETIRE to confirm.'}
+            wide={!d.retired && step === 'retire' && <div className="row">
               <div className="field" style={{ flex: 1 }}><input aria-label="Type RETIRE to confirm" className="mono" placeholder="RETIRE" value={confirm} onChange={(e) => setConfirm(e.target.value)} /></div>
-              <button className="obtn danger" disabled={!!tx.busy || d.enabled || confirm !== 'RETIRE'} onClick={() => tx.send('Retire', [() => tx.write({ ...B, functionName: 'retire' })])}>Retire for good</button>
+              <button className="obtn danger" disabled={busy || d.enabled || confirm !== 'RETIRE'} onClick={() => tx.send('Retire', [() => tx.write({ ...B, functionName: 'retire' })])}>{sending('Retire', 'Retire for good')}</button>
             </div>}>
-            <button className="obtn danger" disabled={d.retired} onClick={() => setStep(step === 'retire' ? undefined : 'retire')}>{step === 'retire' ? 'Cancel' : 'Retire'}</button>
+            {!d.retired && <button className="obtn danger" disabled={step !== 'retire' && (busy || d.enabled)} onClick={() => setStep(step === 'retire' ? undefined : 'retire')}>{step === 'retire' ? 'Cancel' : 'Retire'}</button>}
           </SRow>
         </>)}
       </section>
