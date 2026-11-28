@@ -1,5 +1,7 @@
 // Shared permissionless keeper for every Balancer created by one BalancerFactory.
-// Each tick: discover Balancers from events (re-scanning a reorg window), then for each Balancer simulate
+// Each tick reads one log range covering every factory, Balancer and FWA pool (re-scanning a reorg window). Only a
+// Balancer with new activity, an upkeep in flight or unsettled draws is checked, plus every Balancer once per sweep
+// (`sweepMs`), which covers work no event announces (a Shapes mint fee change). A checked Balancer simulates
 // `performUpkeep` at the gas price it would bid. The simulation returns the contract's reward; the call is
 // sent only when that reward covers the estimated cost under the operator's limits. NoUpkeepNeeded means
 // "nothing to do"; any other revert is reported as a pool error. One in-flight tx per Balancer, replaced with
@@ -7,15 +9,18 @@
 import { createServer } from 'node:http';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import {
-  BaseError, ContractFunctionRevertedError, TransactionNotFoundError, createPublicClient, createWalletClient, decodeEventLog, decodeFunctionData, encodeFunctionData, getAddress, http, parseAbiItem, toHex,
+  BaseError, ContractFunctionRevertedError, TransactionNotFoundError, createPublicClient, createWalletClient, decodeEventLog, decodeFunctionData, encodeFunctionData, getAddress, http, parseAbiItem, toEventSelector, toHex,
   type Abi, type Account, type Address, type Hash, type PublicClient, type TransactionReceipt, type WalletClient,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { poolBalancerAbi } from '../shared/abi';
+import { fwaPoolAbi, poolBalancerAbi } from '../shared/abi';
 import { selectLegacyFactories } from '../shared/legacy';
 import { SETUP_LISTING_MAX_BASEFEE, setupListingWaits } from '../shared/listing';
 
 const CREATED = parseAbiItem('event BalancerCreated(address indexed creator, address indexed balancer, address indexed pool, bytes32 salt)');
+const CREATED_TOPIC = toEventSelector(CREATED);
+// Every released PoolBalancer has pool() with this signature.
+const POOL = parseAbiItem('function pool() view returns (address)');
 /** Reverts that only mean this keeper has nothing to do there now: no work, or the pool's creator has restricted
  *  upkeep to keepers that do not include this one. */
 export const EXPECTED_REVERTS = new Set(['NoUpkeepNeeded', 'KeeperNotApproved', 'StaleSettings', 'PaymentUnavailable', 'MinimumPaymentNotMet']);
@@ -113,6 +118,8 @@ export interface KeeperConfig {
   replaceAfterBlocks?: number;
   maxReplacements?: number;
   logChunk?: bigint;
+  /** Every Balancer is checked at least this often, with or without new events, and the keeper balance is read. */
+  sweepMs?: number;
   log?: (msg: string, extra?: Record<string, unknown>) => void;
   /** Earlier factories whose pools this keeper also services, each with the PoolBalancer ABI it was deployed with
    *  (shared/legacy.ts). A pool's ABI follows its own factory() and is never the current ABI for a legacy pool. */
@@ -134,6 +141,12 @@ interface State {
    *  adding a factory or switching the official one never skips pools created before the switch. */
   scanned?: Record<string, string>;
   balancers: Address[];
+  /** FWA pool per Balancer (lowercase), whose events also mark the Balancer for a check. */
+  pools?: Record<string, Address>;
+  /** Discovery block per Balancer (lowercase), for the reorg code check while it is inside the reorg window. */
+  discovered?: Record<string, string>;
+  /** Balancers to check on the next tick: new activity, or unsettled draws that may need processing later. */
+  dirty?: Record<string, true>;
   /** The upkeep transaction in flight per Balancer, until mined or its nonce is used. */
   pending: Record<string, Pending>;
   /** Consecutive failed ticks per pool; a success clears it. Saved so a restart does not hide a stuck pool. */
@@ -164,6 +177,7 @@ export class Keeper {
   balanceWei: bigint | undefined;
   policies: Record<string, { address?: Address; paid: boolean; settingsHash: Hash; economics?: Record<string, string> }> = {};
   private traceAvailable = true;
+  private lastSweep = 0;
   private abis = new Map<string, Abi>();
   private blockHashes = new Map<string, Hash>();
   private accountingErrors: Record<string, string> = {};
@@ -172,7 +186,7 @@ export class Keeper {
   get failures() { return this.state.failures; }
 
   constructor(cfg: KeeperConfig) {
-    this.c = { legacyFactories: [], reorgWindow: 64, maxGasPriceGwei: 50, setupMaxBaseFeeWei: SETUP_LISTING_MAX_BASEFEE, priorityGwei: 0.05, maxLossWei: 2n * 10n ** 14n, operatingCostWei: 0n, lowBalanceWei: 0n, healthStaleMs: 120_000, replaceAfterBlocks: 3, maxReplacements: 5, logChunk: 10_000n, ...cfg };
+    this.c = { legacyFactories: [], reorgWindow: 64, maxGasPriceGwei: 50, setupMaxBaseFeeWei: SETUP_LISTING_MAX_BASEFEE, priorityGwei: 0.05, maxLossWei: 2n * 10n ** 14n, operatingCostWei: 0n, lowBalanceWei: 0n, healthStaleMs: 120_000, replaceAfterBlocks: 3, maxReplacements: 5, logChunk: 10_000n, sweepMs: 600_000, ...cfg };
     if (!Number.isFinite(this.c.maxGasPriceGwei) || this.c.maxGasPriceGwei <= 0 || !Number.isFinite(this.c.priorityGwei) || this.c.priorityGwei < 0 || this.c.priorityGwei > this.c.maxGasPriceGwei) throw new Error('invalid keeper gas price limits');
     if (this.c.maxLossWei < 0n || this.c.operatingCostWei < 0n || this.c.lowBalanceWei < 0n || this.c.setupMaxBaseFeeWei < 0n) throw new Error('keeper amounts must be nonnegative');
     if (!Number.isSafeInteger(this.c.healthStaleMs) || this.c.healthStaleMs <= 0) throw new Error('invalid health stale interval');
@@ -218,27 +232,58 @@ export class Keeper {
   async discover(head: bigint) {
     const seen = new Set(this.state.balancers.map((b) => b.toLowerCase()));
     const scanned = (this.state.scanned ??= {});
-    for (const source of [{ factory: this.c.factory, fromBlock: this.c.fromBlock }, ...this.c.legacyFactories]) {
-      const key = source.factory.toLowerCase();
-      let from = scanned[key] === undefined ? source.fromBlock : BigInt(scanned[key]) - BigInt(this.c.reorgWindow) + 1n;
-      if (from < source.fromBlock) from = source.fromBlock;
-      for (let start = from; start <= head; start += this.c.logChunk) {
-        const end = start + this.c.logChunk - 1n > head ? head : start + this.c.logChunk - 1n;
-        const logs = await this.pub.getLogs({ address: source.factory, event: CREATED, fromBlock: start, toBlock: end });
-        for (const l of logs) {
-          const b = l.args.balancer!;
+    const pools = (this.state.pools ??= {});
+    const discovered = (this.state.discovered ??= {});
+    const dirty = (this.state.dirty ??= {});
+    const sources = [{ factory: this.c.factory, fromBlock: this.c.fromBlock }, ...this.c.legacyFactories];
+    const factories = new Set(sources.map((s) => s.factory.toLowerCase()));
+    // One range for all sources: each resumes a reorg window before its last scan, or at its own fromBlock.
+    let from = head + 1n;
+    for (const source of sources) {
+      const done = scanned[source.factory.toLowerCase()];
+      let start = done === undefined ? source.fromBlock : BigInt(done) - BigInt(this.c.reorgWindow) + 1n;
+      if (start < source.fromBlock) start = source.fromBlock;
+      if (start < from) from = start;
+    }
+    // Logs at or below the previous head were seen by an earlier tick; only newer ones mark work.
+    const fresh = BigInt(this.state.lastScanned);
+    const owner = new Map<string, string>();
+    for (const b of this.state.balancers) {
+      owner.set(b.toLowerCase(), b.toLowerCase());
+      const pool = pools[b.toLowerCase()];
+      if (pool) owner.set(pool.toLowerCase(), b.toLowerCase());
+    }
+    for (let start = from; start <= head; start += this.c.logChunk) {
+      const end = start + this.c.logChunk - 1n > head ? head : start + this.c.logChunk - 1n;
+      const logs = await this.pub.getLogs({ address: [...sources.map((s) => s.factory), ...owner.keys()] as Address[], fromBlock: start, toBlock: end });
+      for (const l of logs) {
+        const address = l.address.toLowerCase();
+        const block = l.blockNumber ?? head;
+        if (factories.has(address) && l.topics[0] === CREATED_TOPIC) {
+          const { args } = decodeEventLog({ abi: [CREATED], data: l.data, topics: l.topics });
+          const b = getAddress(args.balancer);
+          pools[b.toLowerCase()] = getAddress(args.pool);
           if (!seen.has(b.toLowerCase())) {
             seen.add(b.toLowerCase());
-            this.state.balancers.push(getAddress(b));
-            this.log('discovered', { balancer: b, factory: source.factory, block: l.blockNumber?.toString() });
+            this.state.balancers.push(b);
+            discovered[b.toLowerCase()] = block.toString();
+            dirty[b.toLowerCase()] = true;
+            this.log('discovered', { balancer: b, factory: l.address, block: block.toString() });
           }
+        } else if (block > fresh) {
+          // A factory event (economics, keeper rules) can change every pool's upkeep.
+          if (factories.has(address)) for (const b of this.state.balancers) dirty[b.toLowerCase()] = true;
+          else { const b = owner.get(address); if (b) dirty[b] = true; }
         }
       }
-      scanned[key] = head.toString();
     }
+    for (const source of sources) scanned[source.factory.toLowerCase()] = head.toString();
     // A Balancer whose creation was reorged out has no code; forget it.
     const kept: Address[] = [];
     for (const b of this.state.balancers) {
+      // Code at a discovery older than the reorg window is final.
+      const at = discovered[b.toLowerCase()];
+      if (at === undefined || head - BigInt(at) >= BigInt(this.c.reorgWindow)) { kept.push(b); continue; }
       const code = await this.pub.getCode({ address: b });
       if (code && code !== '0x') kept.push(b);
       else {
@@ -246,6 +291,7 @@ export class Keeper {
         const pending = this.state.pending[b];
         if (pending) this.state.accounting[String(pending.nonce)] = { balancer: b, pending };
         delete this.state.pending[b];
+        delete dirty[b.toLowerCase()];
       }
     }
     this.state.balancers = kept;
@@ -281,20 +327,31 @@ export class Keeper {
         this.log('receipt accounting deferred', { nonce, error: this.accountingErrors[nonce] });
       }
     }
+    const sweep = Date.now() - this.lastSweep >= this.c.sweepMs;
+    const settled = this.state.stats.mined + this.state.stats.reverted;
+    const dirty = this.state.dirty ??= {};
+    let checked = 0;
     for (const b of this.state.balancers) {
+      const key = b.toLowerCase();
+      if (!sweep && !dirty[key] && !this.state.pending[b] && !this.failures[b]) continue;
+      checked++;
       try {
-        await this.service(b, head, block.baseFeePerGas ?? 0n);
+        if (await this.service(b, head, block.baseFeePerGas ?? 0n)) delete dirty[key];
+        else dirty[key] = true;
         this.recordPool(b);
       } catch (e) {
+        dirty[key] = true;
         this.recordPool(b, e as Error);
         this.log('pool error', { balancer: b, error: this.errors[b] });
       }
     }
-    const balance = await this.pub.getBalance({ address: this.address });
+    if (sweep || this.balanceWei === undefined || this.state.stats.mined + this.state.stats.reverted !== settled) {
+      this.balanceWei = await this.pub.getBalance({ address: this.address });
+    }
+    if (sweep) this.lastSweep = Date.now();
     this.save();
-    this.balanceWei = balance;
     this.lastTick = Date.now();
-    this.log('tick complete', { factory: this.c.factory, block: head.toString(), balancers: this.state.balancers.length, balanceWei: balance.toString(), stuck: this.health().stuck });
+    this.log('tick complete', { factory: this.c.factory, block: head.toString(), balancers: this.state.balancers.length, checked, sweep, balanceWei: this.balanceWei.toString(), stuck: this.health().stuck });
   }
 
   /** Local operator bidding limits. The selected policy makes no promise to reimburse this bid. */
@@ -338,30 +395,36 @@ export class Keeper {
     return { policy, paid, settingsHash, economics: economics && Object.fromEntries(Object.entries(economics).map(([k, v]) => [k, String(v)])) };
   }
 
-  private async service(b: Address, head: bigint, baseFee: bigint) {
+  /** True when `b` needs no further checks until new activity: no upkeep work and no unsettled draw that could need
+   *  processing once its grace passes (a stuck draw emits nothing). */
+  private async service(b: Address, head: bigint, baseFee: bigint): Promise<boolean> {
     await this.resolveAbi(b);
+    const pools = (this.state.pools ??= {});
+    pools[b.toLowerCase()] ??= getAddress(await this.pub.readContract({ address: b, abi: [POOL], functionName: 'pool' }));
     const { economics, ...context } = await this.readContext(b, { blockNumber: head });
     const seen = this.policies[b];
     if (seen && seen.settingsHash !== context.settingsHash) this.log('pool settings changed', { balancer: b, ...context, economics });
     this.policies[b] = { address: context.policy, paid: context.paid, settingsHash: context.settingsHash, economics };
     const pending = this.state.pending[b];
-    if (pending && (await this.resolvePending(b, pending, head, baseFee, context))) return;
-    if (!context.paid) return;
+    if (pending && (await this.resolvePending(b, pending, head, baseFee, context))) return false;
+    if (!context.paid) return true;
     // A first listing at high gas would spend the creator's operating ETH beyond the listing budget: wait for gas to fall.
     if (baseFee > this.c.setupMaxBaseFeeWei) {
       const admission = await this.pub.readContract({ address: b, abi: this.abi(b), functionName: 'admissionStatus', blockNumber: head } as never)
         .then(Number, () => undefined);
       if (admission !== undefined && setupListingWaits(admission, baseFee, this.c.setupMaxBaseFeeWei)) {
         this.log('skip: first listing waits for lower gas', { balancer: b, baseFeeGwei: Number(baseFee) / 1e9, limitGwei: Number(this.c.setupMaxBaseFeeWei) / 1e9 });
-        return;
+        return false;
       }
     }
     const { priority, max, cap } = this.fees(baseFee);
     if (baseFee + priority > cap) {
       this.log('skip: basefee above bid cap', { balancer: b, baseFeeGwei: Number(baseFee) / 1e9 });
-      return;
+      return false;
     }
-    await this.attempt(b, head, baseFee, max, priority, context);
+    if ((await this.attempt(b, head, baseFee, max, priority, context)) !== 'idle') return false;
+    const unsettled = await this.pub.readContract({ address: pools[b.toLowerCase()], abi: fwaPoolAbi, functionName: 'unsettledAcquisitionCount', blockNumber: head });
+    return unsettled === 0n;
   }
 
   /** A top-level callTracer reports transaction gas after refunds on Geth. Providers without this capability
@@ -417,16 +480,19 @@ export class Keeper {
     }
   }
 
-  private async attempt(b: Address, head: bigint, baseFee: bigint, maxFeePerGas: bigint, priority: bigint, context: PolicyContext): Promise<boolean> {
+  /** 'idle' when the pool has no upkeep work; true when a transaction was sent. */
+  private async attempt(b: Address, head: bigint, baseFee: bigint, maxFeePerGas: bigint, priority: bigint, context: PolicyContext): Promise<boolean | 'idle'> {
     let quote;
     try {
       quote = await this.quoteCurrent(b, baseFee, maxFeePerGas, priority, context);
     } catch (e) {
       const name = revertName(e);
+      // Each changes only with an event this keeper watches (a draw, deposit, keeper approval) or at the next sweep.
+      if (name === 'NoUpkeepNeeded' || name === 'KeeperNotApproved' || name === 'PaymentUnavailable') return 'idle';
       if (name && EXPECTED_REVERTS.has(name)) return false;
       throw e;
     }
-    if (!context.paid) return false; // disabled since this pass read it
+    if (!context.paid) return 'idle'; // disabled since this pass read it
     if (!quote) {
       this.state.stats.skippedUnprofitable++;
       this.log('skip: unprofitable at current gas', { balancer: b, policy: context.policy });
