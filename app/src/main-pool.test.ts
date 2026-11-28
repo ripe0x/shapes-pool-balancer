@@ -1,6 +1,6 @@
 import { parseEther } from 'viem';
 import { describe, expect, it } from 'vitest';
-import { POSITION_VALUE, creationState, depositShares, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
+import { POSITION_VALUE, creationState, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
 
 const eth = parseEther;
 
@@ -91,5 +91,28 @@ describe('saved manager creation', () => {
   it('keeps a creation with no hash unknown for a day, then lets it go', () => {
     expect(creationState(c, facts).state).toBe('unknown');
     expect(creationState(c, { ...facts, now: 25 * 3600 * 1000 }).state).toBe('failed');
+  });
+});
+
+describe('exitUnlistable (StrategyLib.unlist in exit mode)', () => {
+  const pos = (id: number, state = 1) => ({ id: BigInt(id), state });
+  it('takes active listings only, one batch of 16', () => {
+    const positions = [...Array.from({ length: 20 }, (_, i) => pos(i + 1)), pos(30, 2), pos(31, 3)];
+    const r = exitUnlistable(positions, { id: 0n, since: 0n }, 1_000n);
+    expect(r.ids).toEqual(Array.from({ length: 16 }, (_, i) => BigInt(i + 1)));
+    expect(r.crownedUntil).toBe(0n);
+  });
+  it('holds back our crowned listing inside its 12 h window, then releases it', () => {
+    const positions = [pos(7), pos(8)];
+    const held = exitUnlistable(positions, { id: 7n, since: 1_000n }, 1_000n + 43_199n);
+    expect(held.ids).toEqual([8n]);
+    expect(held.crownedUntil).toBe(1_000n + 43_200n);
+    const free = exitUnlistable(positions, { id: 7n, since: 1_000n }, 1_000n + 43_200n);
+    expect(free.ids).toEqual([7n, 8n]);
+    expect(free.crownedUntil).toBe(0n);
+  });
+  it("ignores another account's crown", () => {
+    expect(exitUnlistable([pos(8)], { id: 99n, since: 1_000n }, 1_000n).ids).toEqual([8n]);
+    expect(exitUnlistable([pos(8)], { id: 99n, since: 1_000n }, 1_000n).crownedUntil).toBe(0n);
   });
 });
