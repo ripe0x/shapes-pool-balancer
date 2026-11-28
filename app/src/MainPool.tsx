@@ -16,7 +16,7 @@ import {
 } from '../../shared/manager-design';
 import {
   MAIN_POOL_OPEN, MANAGER_CREATED, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
-  depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
+  buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
 } from './main-pool';
 
@@ -877,6 +877,41 @@ function useTargetFunding(m: LiveManager) {
   return { target, toBuild, missing: sizesOf(toBuild).reduce((t, u) => t + toBuild[u], 0), needed, short };
 }
 
+/** The owner's own build run: relist returned packs first (a build may not spend their booked backing), then
+ *  build each size up to its count. Backings are the manager's own targets, read live (edge, relistEdgeFor), so the
+ *  owner lists exactly as a keeper would. Returns undefined when nothing needs building or listing. */
+function useOwnerBuild(m: LiveManager, manager: Address, tx: ManagerTx) {
+  const pub = usePublicClient();
+  const target = decodeMix(m.design);
+  const calls = buildCalls(target, m.held, MAX_BUILD_BATCH);
+  const idle = m.book.idle;
+  if (!pub || m.exiting || m.listingPaused || (calls.length === 0 && idle === 0)) return undefined;
+  const B = { address: manager, abi: packManagerAbi } as const;
+  const read = <T,>(functionName: string, args: unknown[] = []) => pub.readContract({ ...B, functionName: functionName as never, args: args as never }) as Promise<T>;
+  const hash = () => read<`0x${string}`>('configurationHash');
+  const steps: [string, () => Promise<`0x${string}`>][] = [];
+  if (idle > 0) steps.push([`List ${idle} returned pack${idle === 1 ? '' : 's'}`, async () => {
+    const n = Number(await read<bigint>('idlePackCount'));
+    // `list` relists from the end of the idle list.
+    const ids = await Promise.all(Array.from({ length: Math.min(n, MAX_LIST_BATCH) }, (_, i) => read<bigint>('idlePackAt', [BigInt(n - 1 - i)])));
+    const proposals = await Promise.all(ids.map(async (id) => {
+      const [, backing, ok] = await read<readonly [bigint, bigint, boolean]>('relistEdgeFor', [id]);
+      if (!ok) throw new Error("FWA's terms don't allow relisting right now.");
+      return backing;
+    }));
+    return tx.write({ ...B, functionName: 'list', args: [proposals, 0n, await hash()] });
+  }]);
+  for (const c of calls) steps.push([`Build ${c.count} ${sizeLabel(c.units)}${c.count === 1 ? '' : 's'}`, async () => {
+    const [, backing, ok] = await read<readonly [bigint, bigint, boolean]>('edge', [BigInt(c.units)]);
+    if (!ok) throw new Error("FWA's terms don't allow new packs right now.");
+    return tx.write({ ...B, functionName: 'build', args: [BigInt(c.units), Array<bigint>(c.count).fill(backing), 0n, await hash()] });
+  }]);
+  const label = 'Build and list now';
+  return { label, run: () => tx.send(label, steps), busy: !!tx.busy };
+}
+const MAX_BUILD_BATCH = 4;  // VaultLib.MAX_BUILD_BATCH
+const MAX_LIST_BATCH = 8;   // VaultLib.MAX_LIST_BATCH
+
 /** After creation, until the target is first fully listed and before any pick: what happens next, as the community
  *  pool's setup panel. Keepers build; the app does not, since build backings follow keeper-side proposal rules. */
 function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manager: Address; owner: boolean; tx: ManagerTx; setTab: (t: ManagerTab) => void }) {
@@ -886,6 +921,7 @@ function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manag
   const total = packCount(target);
   const listed = m.book.listed;
   const show = !m.exiting && total > 0 && listed < total && m.keeps === 0 && m.bids === 0;
+  const own = useOwnerBuild(m, manager, tx);
   useEffect(() => {
     if (!show || !pub || !MANAGER_FACTORY) return;
     let live = true;
@@ -925,7 +961,7 @@ function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manag
             {stalled
               ? <><span className="sb error">Needs {eth(short_, 5)} ETH more to build every pack in your target.</span>
                 {owner && <button className="btn" style={{ marginTop: 10 }} disabled={!!tx.busy} onClick={deposit}>{tx.busy ? 'Sending…' : `Add ${eth(short_, 5)} ETH`}</button>}</>
-              : <span className="sb">{waiting ?? <>A keeper builds and lists them, paid from the ETH you deposited. A new manager's first run catches up on recent FWA history, so this usually takes a few minutes.{minutes !== undefined && minutes >= 30 && ' Taking longer than usual. Your ETH stays in the manager and you can withdraw it any time.'}</>}</span>}
+              : <span className="sb">{waiting ?? <>A keeper builds and lists them, paid from the ETH you deposited, or you can build them now yourself. A new manager's first run catches up on recent FWA history, so a keeper usually takes a few minutes.{minutes !== undefined && minutes >= 30 && ' Taking longer than usual. Your ETH stays in the manager and you can withdraw it any time.'}</>}</span>}
           </div>
           <span className="pst">{listed} of {total}</span>
         </li>
@@ -934,6 +970,10 @@ function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manag
     </div>
     <div className="setup-side">
       <span className="lbl">WHILE YOU WAIT</span>
+      {owner && own && !stalled && <>
+        <button className={`btn${own.busy ? ' busy' : ''}`} disabled={own.busy} onClick={own.run}>{own.busy ? `${tx.busy}…` : own.label}</button>
+        <p className="note">Builds and lists from your wallet now; you pay the gas and the manager pays you its keeper rate.</p>
+      </>}
       {minutes !== undefined && <p className="note">Created {minutes < 1 ? 'just now' : `${minutes} minute${minutes === 1 ? '' : 's'} ago`}.</p>}
       <div className="setup-links">
         <button className="link quiet" onClick={() => setTab('packs')}><span>Change your packs</span><span>Packs →</span></button>
@@ -954,6 +994,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
   const [mode, setMode] = useState<'deposit' | 'claim'>();
   const [amount, setAmount] = useState('');
   const { target, toBuild, needed, short: short_, missing: missingPacks } = useTargetFunding(m);
+  const own = useOwnerBuild(m, manager, tx);
   const listed = listedBySize(m);
   const sizes = [...new Set([...sizesOf(target), ...Object.keys(listed).map(Number)])].sort((a, b) => a - b);
   const chance = (b: bigint) => shareOf(weightOf(b), m.pool.totalWeight);
@@ -976,7 +1017,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
         </div>
 
         <div className="blk">
-          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <button className="link" onClick={() => setTab('packs')}>Change packs</button>}</div>
+          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <span>{own && <button className="link" disabled={own.busy} onClick={own.run} style={{ marginRight: 16 }}>{own.busy ? `${tx.busy}…` : own.label}</button>}<button className="link" onClick={() => setTab('packs')}>Change packs</button></span>}</div>
           <p className="desc">Your target mix against what's listed on FWA now. Each draw picks one listing; packs with lower backing come up more often.</p>
           {items.length || missing.length ? <InventoryGrid items={items} missing={missing} /> : <p className="foot">No packs are listed on FWA right now.</p>}
           <div className="ptab" role="table" aria-label="Packs">
@@ -1182,6 +1223,12 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => exitWork('Turn packs into ETH', 'liquidate', 16n)}>Turn into ETH</button>
             </SRow>
           </>}
+          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}.` : 'Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas.'} value={String(m.book.listed)}>
+            <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Send packs to your wallet', [
+              ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [m.exit.ids] })],
+              ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(m.exit.ids.length)] })],
+            ])}>{tx.busy?.startsWith('Unlist packs') || tx.busy?.startsWith('Send packs') ? `${tx.busy}…` : `Send ${m.exit.ids.length} pack${m.exit.ids.length === 1 ? '' : 's'}`}</button>
+          </SRow>}
           <SRow label="Idle packs" desc="Takes unlisted packs to your wallet." value={String(m.book.idle)}>
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
           </SRow>

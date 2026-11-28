@@ -1,6 +1,6 @@
 import { parseEther } from 'viem';
 import { describe, expect, it } from 'vitest';
-import { POSITION_VALUE, creationState, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
+import { POSITION_VALUE, buildCalls, creationState, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
 
 const eth = parseEther;
 
@@ -114,5 +114,12 @@ describe('exitUnlistable (StrategyLib.unlist in exit mode)', () => {
   it("ignores another account's crown", () => {
     expect(exitUnlistable([pos(8)], { id: 99n, since: 1_000n }, 1_000n).ids).toEqual([8n]);
     expect(exitUnlistable([pos(8)], { id: 99n, since: 1_000n }, 1_000n).crownedUntil).toBe(0n);
+  });
+});
+
+describe('buildCalls (owner build up to the pack mix)', () => {
+  it('builds only what is missing per size, at most one batch per call', () => {
+    expect(buildCalls({ 3: 6, 5: 1, 10: 2 }, { 3: 1, 10: 2 }, 4)).toEqual([{ units: 3, count: 4 }, { units: 3, count: 1 }, { units: 5, count: 1 }]);
+    expect(buildCalls({ 3: 3 }, { 3: 3 }, 4)).toEqual([]);
   });
 });

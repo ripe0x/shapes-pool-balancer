@@ -62,7 +62,7 @@ export const MANAGER_PARAMS = {
 const KEEPER_PAID = parseAbiItem('event KeeperPaid(address indexed keeper, uint256 amount)');
 const TOKENS_BURNED = parseAbiItem('event TokensBurned(uint256 amount)');
 const POSITION_UPDATED = parseAbiItem('event PositionUpdated(uint256 indexed listingId, uint256 packId, uint256 value, uint256 backing, uint256 feeDebt, uint64 allocatedAt, uint8 state)');
-const CASH_RECEIPT = parseAbiItem('event CashReceipt(uint256 indexed listingId, uint8 outcome, uint256 amount)');
+const PICKED = parseAbiItem('event Picked(uint256 indexed listingId, bool kept)');
 const CHECKPOINT = parseAbiItem('event Checkpoint(uint256 indexed epoch, uint256 nav, uint256 supply, uint256 filledShares, uint256 paid, uint256 distributed)');
 const WITHDRAWN = parseAbiItem('event Withdrawn(address indexed to, uint256 amount)');
 export const MANAGER_CREATED = parseAbiItem('event ManagerCreated(address indexed manager, address indexed owner, uint256 indexed index, uint256 funding)');
@@ -116,6 +116,15 @@ async function readBook(pub: Pub, address: Address, abi: typeof packVaultAbi | t
 
 /** Lifetime keep and bid outcomes from position events: a selection (Allocated) resolves either by a keep receipt
  *  or by the pack coming back. */
+/** PackAccount.build calls that bring each size up to the owner's count: at most `batch` packs per call. */
+export function buildCalls(target: Record<number, number>, held: Record<number, number>, batch: number) {
+  const calls: { units: number; count: number }[] = [];
+  for (const u of Object.keys(target).map(Number).sort((a, b) => a - b)) {
+    for (let left = Math.max(0, target[u] - (held[u] ?? 0)); left > 0; left -= batch) calls.push({ units: u, count: Math.min(batch, left) });
+  }
+  return calls;
+}
+
 export function outcomes(updates: { listingId: bigint; state: number }[], keepReceipts: bigint[]) {
   const kept = new Set(keepReceipts.map(String));
   const selected = new Set<string>();
@@ -227,9 +236,9 @@ export async function readManager(pub: Pub, manager: Address) {
   const [crownId, crownSince] = await Promise.all([f('topListingId'), f('topListingSince')]);
   const exit = exitUnlistable(book.positions, { id: crownId, since: crownSince }, block.timestamp);
   const held = Object.fromEntries(await Promise.all(sizesOf(decodeMix(design)).map(async (u) => [u, Number(await r<bigint>('recipeCount', [BigInt(u)]))] as const)));
-  const logs = await accountLogs(pub, manager, [POSITION_UPDATED, CASH_RECEIPT, KEEPER_PAID, TOKENS_BURNED, WITHDRAWN], deploymentBlock, blockNumber);
+  const logs = await accountLogs(pub, manager, [POSITION_UPDATED, PICKED, KEEPER_PAID, TOKENS_BURNED, WITHDRAWN], deploymentBlock, blockNumber);
   const updates = named(logs, 'PositionUpdated').map((l) => argsOf<{ listingId: bigint; state: number }>(l));
-  const keeps = named(logs, 'CashReceipt').map((l) => argsOf<{ listingId: bigint; outcome: number }>(l)).filter((a) => a.outcome === 1).map((a) => a.listingId);
+  const keeps = named(logs, 'Picked').map((l) => argsOf<{ listingId: bigint; kept: boolean }>(l)).filter((a) => a.kept).map((a) => a.listingId);
   const total = (name: string) => named(logs, name).reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
   return {
     manager, owner, blockNumber, baseFee: block.baseFeePerGas ?? 0n, chainTime: Number(block.timestamp), deploymentBlock, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held, exit,
