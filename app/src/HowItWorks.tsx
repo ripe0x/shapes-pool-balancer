@@ -210,7 +210,7 @@ export function HowItWorksMain() {
     <HiwTabs main />
     {!MAIN_POOL_OPEN && <StatusBar head="Not open yet." body={`The shared vault${MANAGER_FACTORY ? ' and personal managers are' : ' is'} coming soon.`} />}
     <main className="page hiw">
-      <p className="note hiw-switch">Earning on FWA's main pool through the shared vault{MANAGER_FACTORY ? ' or a personal manager' : ''}.</p>
+      <p className="note hiw-switch">Listing on FWA's main pool through the shared vault{MANAGER_FACTORY ? ' or a personal manager' : ''}.</p>
       <h1 className="title">How the main pool works</h1>
       <p className="lead">The shared vault{MANAGER_FACTORY ? ' and personal managers' : ''} put ETH to work on FWA's main pool. Each builds Shape packs and lists them with ETH backing.</p>
 
