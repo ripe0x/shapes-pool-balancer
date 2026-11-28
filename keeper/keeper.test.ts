@@ -4,7 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { decide, gasLimitFor, Keeper, MAINNET_RPC, STUCK_TICKS, MAX_TRANSACTION_GAS, minimumPayment, paymentAt, paymentFloor, traceGasUsed, tracingUnsupported, UPKEEP_GAS_FLOOR, validateRuntimeIdentity } from './keeper';
+import { decide, gasLimitFor, Keeper, MAINNET_RPC, STUCK_TICKS, MAX_TRANSACTION_GAS, minimumPayment, paymentAt, paymentFloor, sendRefused, traceGasUsed, tracingUnsupported, UPKEEP_GAS_FLOOR, validateRuntimeIdentity } from './keeper';
 
 const GWEI = 10n ** 9n;
 
@@ -85,8 +85,17 @@ it('only provider capability failures disable tracing for other pools', () => {
   const failure = (code: number) => new BaseError('RPC failed', { cause: Object.assign(new Error('RPC failure'), { code }) });
   expect(tracingUnsupported(failure(-32601))).toBe(true);
   expect(tracingUnsupported(failure(-32004))).toBe(true);
+  expect(tracingUnsupported(failure(-32005))).toBe(true);
   expect(tracingUnsupported(failure(-32000))).toBe(false);
   expect(tracingUnsupported(new Error('timeout'))).toBe(false);
+});
+
+it('only a rate-limit refusal counts as a send that broadcast nothing', () => {
+  const failure = (cause: object) => new BaseError('RPC failed', { cause: Object.assign(new Error('RPC failure'), cause) });
+  expect(sendRefused(failure({ code: -32005 }))).toBe(true);
+  expect(sendRefused(failure({ status: 429 }))).toBe(true);
+  expect(sendRefused(failure({ code: -32000 }))).toBe(false); // e.g. "already known": it may be in a mempool
+  expect(sendRefused(new Error('timeout'))).toBe(false);
 });
 
 describe('fee-indexed minimum payment', () => {

@@ -87,8 +87,14 @@ export function traceGasUsed(value: unknown, gasLimit: bigint): bigint {
   return used;
 }
 
-export const tracingUnsupported = (e: unknown): boolean => e instanceof BaseError
-  && Boolean(e.walk((x) => typeof x === 'object' && x !== null && 'code' in x && (x.code === -32601 || x.code === -32004)));
+const rpcCode = (e: unknown, codes: number[]): boolean => e instanceof BaseError
+  && Boolean(e.walk((x) => typeof x === 'object' && x !== null && 'code' in x && codes.includes(x.code as number)));
+/** -32005 counts as unsupported: Tenderly's public gateway refuses every debug_traceCall with it, and each refused trace
+ *  spends the per-IP budget so the upkeep send that follows is refused too. */
+export const tracingUnsupported = (e: unknown): boolean => rpcCode(e, [-32601, -32004, -32005]);
+/** The RPC answered with a rate-limit refusal (-32005, or HTTP 429), so it did not forward the transaction. */
+export const sendRefused = (e: unknown): boolean => rpcCode(e, [-32005])
+  || (e instanceof BaseError && Boolean(e.walk((x) => typeof x === 'object' && x !== null && 'status' in x && x.status === 429)));
 
 export interface KeeperConfig {
   rpcUrl: string;
@@ -432,7 +438,14 @@ export class Keeper {
     this.state.pending[b] = { hashes: [], nonce, settingsHash: context.settingsHash, policy: context.policy, minimumReward: minimumReward.toString(), minimumGas: minimumGas.toString(), offers: {}, gas: gas.toString(), estimate: gasEstimate.toString(), expenseGas: expenseGas.toString(), expenseSource, maxFeePerGas: maxFeePerGas.toString(), maxPriorityFeePerGas: priority.toString(), sentBlock: head.toString(), replacements: 0 };
     this.save();
     // A lost response may still have broadcast. Preserve its nonce until receipts or eviction establish its fate.
-    const hash = await this.send(b, nonce, maxFeePerGas, priority, gas, context.settingsHash, minimumReward, minimumGas);
+    let hash: Hash;
+    try {
+      hash = await this.send(b, nonce, maxFeePerGas, priority, gas, context.settingsHash, minimumReward, minimumGas);
+    } catch (e) {
+      // A refused send broadcast nothing: free the nonce now instead of tracking it as a possibly broadcast send.
+      if (sendRefused(e)) { delete this.state.pending[b]; this.save(); }
+      throw e;
+    }
     this.state.pending[b].hashes.push(hash);
     this.state.pending[b].offers![hash] = { policy: context.policy, minimumReward: minimumReward.toString(), minimumGas: minimumGas.toString(), gas: gas.toString(), estimate: gasEstimate.toString(), expenseGas: expenseGas.toString(), expenseSource };
     this.save();
