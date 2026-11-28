@@ -1664,8 +1664,6 @@ function DesignEditor({ d, tx, mode, me, create }: DesignProps) {
         <div className="sub"><span>Shapes mint fees</span><span>{eth(capital.inventoryCost - backingWei, 5)}</span></div>
         <div className="sub"><span>Listing and maintenance budget</span><span>{eth(deposit - capital.inventoryCost, 5)}</span></div>
       </>}
-      <div className="row2"><span className="k">{d.creatorFeeAccounting ? 'Estimated creator fees per draw' : d.profitAccounting ? 'Estimated creator proceeds per draw' : 'Your earnings per draw'}</span><span>{econ?.creatorEarningsKnown ? `${perDraw(econ.creatorEarningsPerDraw)} ETH` : 'Unavailable'}</span></div>
-      {d.creatorFeeAccounting && <div className="row2"><span className="k">Projected bankroll cash margin per draw</span><span>{econ?.marginPerDraw === undefined ? 'Unavailable' : `${perDraw(econ.marginPerDraw)} ETH`}</span></div>}
     </div>
   );
   // Progress panel (7b): while a creation started here runs, and after it stops on an error, in place of the button and
@@ -2017,7 +2015,6 @@ function DesignEditor({ d, tx, mode, me, create }: DesignProps) {
                 : <div><span>Above the operating requirement</span>{figureEth(ev && have - needed, 6)}</div>}
             </>
           )}
-          <div><span>{d.creatorFeeAccounting ? 'Estimated creator fees per draw' : d.profitAccounting ? 'Estimated creator proceeds per draw' : 'Your earnings per draw'}</span><span>{econ?.creatorEarningsKnown ? `${perDraw(econ.creatorEarningsPerDraw)} ETH` : 'Unavailable'}</span></div>
         </div>
         )}
         {!d.profitAccounting && reviewedRate === 10_000 ? <p className="note error">100% leaves no new owner proceeds for pool operations.</p>
@@ -2281,8 +2278,6 @@ export function Overview({ d, tx, isCreator, me, setTab }: { d: D; tx: Tx; isCre
   const B = { address: d.balancer, abi: poolBalancerAbi } as const;
   const [mode, setMode] = useState<'deposit' | 'claim'>();
   const [amount, setAmount] = useState('');
-  const [assume, setAssume] = useState({ open: false, perDay: '40' });
-  const [how, setHow] = useState(false);
   const [allClaims, setAllClaims] = useState(false);
   const pub = usePublicClient();
   const plan = d.target ? unpackPlan(d.target) : ZERO;
@@ -2291,15 +2286,6 @@ export function Overview({ d, tx, isCreator, me, setTab }: { d: D; tx: Tx; isCre
   const staged = d.listings.filter(isStaged);
   const stagedBacking = listedShapeCounts(staged, 5).reduce((sum, n, i) => sum + BigInt(n) * DENOMS[i], 0n);
   const activateCount = activationBatch(d.listings, d.unsettled);
-  const curated = d.listings.filter((l) => l.kind === 1 && l.state === 1 && l.fwaStatus === 1);
-  const bases = curated.map((l) => l.base);
-  // Earnings run on the board as listed: each Shape prize keeps its actual FWA price (markup and fees at listing time).
-  const livePrices: bigint[][] = [];
-  for (const l of d.listings) if (l.kind === 2 && isSelectable(l)) (livePrices[l.denom] ??= []).push(l.price);
-  const econ = !d.policyUnavailable && !d.mintFeeUnavailable && plan.some(Boolean)
-    ? economics(actualShapes, { curatedBases: bases, curatedPrices: curated.map((l) => l.price), markupBps: d.markupBps, profitAccounting: d.profitAccounting, creatorFeeAccounting: d.creatorFeeAccounting, creatorRevenueBps: d.creatorRevenueBps, edgeBps: Number(d.edgeBps), mintFee: d.mintFee, restockFee: d.restockFee!, baseFee: d.baseFee, paidUpkeepEnabled: d.paidUpkeepEnabled, shapePrices: livePrices, economics: d.economics, restockFees: d.restockFees, keeperQuotes: d.keeperQuotes })
-    : undefined;
-  const month = econ?.creatorEarningsKnown ? econ.creatorEarningsPerDraw * (Number(assume.perDay) || 0) * 30 : 0;
   const missing = plan.reduce((sum, n, i) => sum + Math.max(0, n - actualShapes[i]), 0);
   const expectedFees = d.listings.filter((listing) => listing.kind === 2 && (isSelectable(listing) || isStaged(listing))).reduce((sum, listing) => sum + listing.price - listing.base, 0n);
   const fund = operatingCash(d.balance, d.creatorCredit, d.profitAccounting, d.creatorFeeAccounting);
@@ -2496,24 +2482,6 @@ export function Overview({ d, tx, isCreator, me, setTab }: { d: D; tx: Tx; isCre
           </>}
           <div style={{ marginTop: 20 }}><span className="fig32">{eth(d.creatorCredit, 5)}</span><span className="u13">{d.creatorFeeAccounting ? 'ETH accrued creator fees' : d.profitAccounting ? 'ETH earned proceeds' : 'ETH earnings available'}</span></div>
           {d.profitAccounting && !d.creatorFeeAccounting && (d.unsettled > 0n || d.awaitingUpkeep > 0) && <p className="foot">Proceeds update after draws and maintenance settle.</p>}
-          {econ?.creatorEarningsKnown ? <>
-            <div className="kvs">
-              <div className="kv"><span className="k">{d.creatorFeeAccounting ? 'Projected creator fees' : d.profitAccounting ? 'Projected cash margin' : 'Estimated earnings'}</span><span className={month < 0 ? 'error' : undefined}>{signed(month)} ETH a month</span></div>
-              {d.creatorFeeAccounting && <div className="kv"><span className="k">Projected bankroll cash margin</span><span>{econ.marginPerDraw === undefined ? 'Unavailable' : `${signed(econ.marginPerDraw * (Number(assume.perDay) || 0) * 30)} ETH a month`}</span></div>}
-            </div>
-            <p className="foot">{perDraw(econ.creatorEarningsPerDraw)} ETH a draw, at {assume.perDay} draws a day. <button className="link" style={{ fontSize: 13 }} onClick={() => setAssume({ ...assume, open: !assume.open })}>Change</button>. Assumes sales continue at today's mix. <button className="link" style={{ fontSize: 13 }} onClick={() => setHow(!how)}>How this is worked out</button></p>
-            {assume.open && <div className="acts"><div className="field" style={{ width: 150 }}><input aria-label="Draws per day" value={assume.perDay} onChange={(e) => setAssume({ ...assume, perDay: e.target.value })} inputMode="numeric" /><span className="u">/DAY</span></div></div>}
-            {how && <div className="kvs">
-              <div className="kv"><span className="k">Expected settled owner proceeds</span><span>{econ.ownerProceeds.toFixed(5)} ETH</span></div>
-              {(!d.profitAccounting || d.creatorFeeAccounting) && <div className="kv"><span className="k">Revenue retained per draw</span><span>{perDraw(econ.retainedRevenuePerDraw)} ETH</span></div>}
-              {d.profitAccounting && <div className="kv"><span className="k">Expected replacement backing</span><span>−{econ.replacementCostsPerDraw.toFixed(5)} ETH</span></div>}
-              <div className="kv"><span className="k">Expected replacement mint costs</span><span>{d.profitAccounting && '−'}{econ.mintFeesPerDraw.toFixed(5)} ETH</span></div>
-              {!d.profitAccounting && <div className="kv"><span className="k">Expected surcharge in drawn prizes</span><span>{econ.restockFeesPerDraw.toFixed(5)} ETH</span></div>}
-              <div className="kv"><span className="k">Estimated keeper pay</span><span>−{econ.keeperCostKnown ? `${econ.keeperPayPerDraw?.toFixed(5)} ETH` : 'Quote unavailable'}</span></div>
-              {d.creatorFeeAccounting && <div className="kv"><span className="k">Projected bankroll cash margin per draw</span><span>{econ.marginPerDraw === undefined ? 'Unavailable' : `${perDraw(econ.marginPerDraw)} ETH`}</span></div>}
-              <p className="foot">{d.creatorFeeAccounting ? 'Creator fees are gross revenue. Bankroll cash margin is separate from creator fees.' : d.profitAccounting ? 'Projected cash margin at this mix. Curated NFT acquisition costs are not included. Actual wins and costs vary.' : 'Earnings are separate from overall pool creator net results. Demand, replacement backing, mint costs and keeper costs affect those results.'}</p>
-            </div>}
-          </> : <p className="foot">{d.policyUnavailable || (d.profitAccounting && econ && !econ.creatorEarningsKnown) ? 'Estimate unavailable while keeper quotes cannot be read.' : d.mintFeeUnavailable ? 'Estimate unavailable while the mint fee cannot be read.' : 'Estimates appear once a prize is listed and a mix is saved.'}</p>}
         </div>
 
         <div className="blk">
