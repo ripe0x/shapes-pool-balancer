@@ -239,7 +239,7 @@ export function HowItWorksMain() {
         <section className="hiw-sec">
           <h2 className="h3">5. Personal managers</h2>
           <p className="hiw-p">A manager runs the same strategy with only your ETH, in a contract only you can withdraw from. The factory that created it keeps no control. There are no shares or checkpoints: idle ETH can be withdrawn at any time.</p>
-          <p className="hiw-p"><b>Exit mode</b> unlists every pack and turns it back into ETH. A pack a buyer has already drawn returns once FWA settles it. You can leave exit mode later; listing stays paused until you resume it.</p>
+          <p className="hiw-p"><b>Exit mode</b> pauses listing. From Settings you then unlist every pack and turn it into ETH, paying the gas. Your top-ranked pack can leave FWA without its 1% fee 12 h after taking the top spot. A pack a buyer has already drawn returns once FWA settles it. You can leave exit mode later; listing stays paused until you resume it.</p>
         </section>
       )}
 

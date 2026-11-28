@@ -30,6 +30,21 @@ export const POSITION_VALUE = parseEther('0.1248');
 /** PackVault.MIN_DEPOSIT: deposits must carry at least this plus the request charge. */
 export const MIN_DEPOSIT = parseEther('0.01');
 const ACTIVE = 1, ALLOCATED = 2, OWED = 3;
+/** StrategyLib: MAX_BATCH listings per call; FWA's top listing can leave without its 1% fee only after 12 h. */
+const EXIT_BATCH = 16;
+const CROWN_EXIT_WINDOW = 12n * 3600n;
+
+/** Active listings an exit `unlist` call moves now, at most one batch. StrategyLib skips the crowned listing inside its
+ *  12 h window, so it is left out here; `crownedUntil` is when it can leave (0 when none is held back). */
+export function exitUnlistable(positions: readonly { id: bigint; state: number }[], crown: { id: bigint; since: bigint }, now: bigint) {
+  const held = crown.id !== 0n && now < crown.since + CROWN_EXIT_WINDOW;
+  const active = positions.filter((p) => p.state === ACTIVE);
+  const crowned = held && active.some((p) => p.id === crown.id);
+  return {
+    ids: active.filter((p) => !(held && p.id === crown.id)).slice(0, EXIT_BATCH).map((p) => p.id),
+    crownedUntil: crowned ? crown.since + CROWN_EXIT_WINDOW : 0n,
+  };
+}
 
 /** deploy/manager.json in shapes-fwa-pool: the default PackManagerFactory.create parameters. The designer sets
  *  packUnitsMask from the chosen mix. */
@@ -208,13 +223,16 @@ export async function readManager(pub: Pub, manager: Address) {
   const book = await readBook(pub, manager, packManagerAbi, fwa, blockNumber);
   const design = await r<bigint>('design');
   const pool = await readMainPool(pub, fwa, blockNumber);
+  const f = (functionName: 'topListingId' | 'topListingSince') => pub.readContract({ address: fwa, abi: fwaV2Abi, functionName, blockNumber }) as Promise<bigint>;
+  const [crownId, crownSince] = await Promise.all([f('topListingId'), f('topListingSince')]);
+  const exit = exitUnlistable(book.positions, { id: crownId, since: crownSince }, block.timestamp);
   const held = Object.fromEntries(await Promise.all(sizesOf(decodeMix(design)).map(async (u) => [u, Number(await r<bigint>('recipeCount', [BigInt(u)]))] as const)));
   const logs = await accountLogs(pub, manager, [POSITION_UPDATED, CASH_RECEIPT, KEEPER_PAID, TOKENS_BURNED, WITHDRAWN], deploymentBlock, blockNumber);
   const updates = named(logs, 'PositionUpdated').map((l) => argsOf<{ listingId: bigint; state: number }>(l));
   const keeps = named(logs, 'CashReceipt').map((l) => argsOf<{ listingId: bigint; outcome: number }>(l)).filter((a) => a.outcome === 1).map((a) => a.listingId);
   const total = (name: string) => named(logs, name).reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
   return {
-    manager, owner, blockNumber, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held,
+    manager, owner, blockNumber, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held, exit,
     ...outcomes(updates, keeps), keeperPay: total('KeeperPaid'), tokensBurned: total('TokensBurned'), withdrawn: total('Withdrawn'),
   };
 }
@@ -223,7 +241,7 @@ export async function readManager(pub: Pub, manager: Address) {
 /** `target`: packs below the owner's counts and the ETH short of building them with the reserve, when counts are set. */
 export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'edge' | 'book' | 'balance' | 'params'>, cost: bigint | undefined,
   target?: { missing: number; short: bigint }) {
-  if (m.exiting) return { head: 'Exiting.', body: 'Packs are being unlisted and turned back into ETH.' };
+  if (m.exiting) return { head: 'Exiting.', body: 'Listing is paused. Unlist your packs and turn them into ETH in Settings.' };
   if (m.listingPaused) return { head: 'Listing paused.', body: 'Listed packs stay listed. New packs are not built.' };
   if (!m.edge[2]) return { head: 'New investment paused.', body: "FWA conditions don't allow new packs right now. Withdrawals still work." };
   const need = cost === undefined ? 0n : cost + m.params.reserve;

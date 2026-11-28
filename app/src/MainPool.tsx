@@ -661,7 +661,7 @@ function ManagerDesign({ fresh, style, mix, onChange, onReset, view, note, error
             <li>Every draw on the main pool picks one listing. Packs with lower backing come up more often.</li>
             <li>When a pack is picked, the buyer keeps it or takes its backing in ETH. Either way the manager is paid and lists a pack again.</li>
             <li>Backing is {(MANAGER_PARAMS.backingRatioBps / 10_000).toFixed(4)}× pack value, so a kept pack repays its Shapes and mint fees.</li>
-            <li>Only you can withdraw. Exit mode turns every pack back into ETH.</li>
+            <li>Only you can withdraw. In exit mode you unlist every pack and turn it into ETH.</li>
           </ol>
         )}
         <div className="dsec">
@@ -988,7 +988,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
               <button className="btn" disabled={!!tx.busy || !value || value > m.balance} onClick={() => value && tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, value] })]).then((ok) => ok && setMode(undefined))}>Withdraw {amount || '0'} ETH</button>
             </div>
           )}
-          <p className="foot">ETH in listed packs comes back when they are picked, or all at once with exit mode in Settings.</p>
+          <p className="foot">ETH in listed packs comes back when they are picked, or through exit mode in Settings.</p>
         </div>
 
         <div className="blk">
@@ -1068,6 +1068,13 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
   const [confirmExit, setConfirmExit] = useState(false);
   const busy = !!tx.busy;
   const control = (name: string, fn: string, args: unknown[]) => tx.send(name, [() => tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args } as never)]);
+  const pub = usePublicClient();
+  // Exit work is unpaid (minPay 0) and no keeper does it: the owner sends it and pays the gas.
+  const exitWork = (name: string, fn: 'unlist' | 'liquidate', first: unknown) => tx.send(name, [async () => {
+    const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
+    return tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args: [first, 0n, expected] } as never);
+  }]);
+  const crownTime = m.exit.crownedUntil ? new Date(Number(m.exit.crownedUntil) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
   const go = (id: string) => { setAt(id); document.getElementById(`set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   const budget = (cap: bigint, rate: bigint, now: bigint) => `${eth(now, 4)} of ${eth(cap, 3)} ETH · ${eth(rate, 3)} ETH a day`;
   const group = (id: string, title: string, desc: string, rows: ReactNode) => (
@@ -1083,13 +1090,22 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           <SRow label="New listings" desc="Pausing stops new listings. Listed packs stay listed." value={m.listingPaused ? 'Paused' : 'On'}>
             <button className="btn sec" disabled={busy || !owner || m.exiting} onClick={() => control(m.listingPaused ? 'Resume listings' : 'Pause new listings', 'setListingPaused', [!m.listingPaused])}>{m.listingPaused ? 'Resume' : 'Pause'}</button>
           </SRow>
-          <SRow label="Exit mode" desc={confirmExit ? 'Every pack will be unlisted and turned back into ETH. Confirm to send.' : 'Unlists every pack and turns it back into ETH. You can leave exit mode later.'} value={m.exiting ? 'On' : 'Off'}>
+          <SRow label="Exit mode" desc={confirmExit ? 'Pauses listing so you can unlist every pack and turn it into ETH. Confirm to send.' : 'Pauses listing so you can unlist every pack and turn it into ETH. You pay the gas. You can leave exit mode later.'} value={m.exiting ? 'On' : 'Off'}>
             {m.exiting
               ? <button className="btn sec" disabled={busy || !owner} onClick={() => control('Leave exit mode', 'setExiting', [false])}>Leave exit mode</button>
               : confirmExit
                 ? <><button className="link quiet" onClick={() => setConfirmExit(false)}>Cancel</button><button className="btn sec" disabled={busy} onClick={() => { setConfirmExit(false); control('Start exit', 'setExiting', [true]); }}>Confirm exit</button></>
                 : <button className="btn sec" disabled={busy || !owner} onClick={() => setConfirmExit(true)}>Start exit</button>}
           </SRow>
+          {m.exiting && <>
+            <SRow label="Listed packs" desc={m.exit.crownedUntil ? `Your top-ranked pack can leave FWA without its 1% fee from ${crownTime}.` : `Takes up to 16 packs off FWA per transaction.`} value={String(m.book.listed)}>
+              <button className="btn sec" disabled={busy || !owner || m.exit.ids.length === 0} onClick={() => exitWork('Unlist packs', 'unlist', m.exit.ids)}>Unlist {m.exit.ids.length || ''} pack{m.exit.ids.length === 1 ? '' : 's'}</button>
+            </SRow>
+            {m.book.bought > 0 && <SRow label="Picked packs" desc="Come back once FWA settles them." value={String(m.book.bought)} />}
+            <SRow label="Turn packs into ETH" desc="Redeems unlisted packs for their Shapes' backing. Up to 16 per transaction." value={String(m.book.idle)}>
+              <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => exitWork('Turn packs into ETH', 'liquidate', 16n)}>Turn into ETH</button>
+            </SRow>
+          </>}
           <SRow label="Idle packs" desc="Takes unlisted packs to your wallet." value={String(m.book.idle)}>
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
           </SRow>
