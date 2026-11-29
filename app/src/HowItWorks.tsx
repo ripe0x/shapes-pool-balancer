@@ -4,6 +4,7 @@ import { BY_VALUE, DENOMS, V1_ECONOMICS, capitalOf, economics, evaluate, maxSurc
 import { ethNeeded, playerView, presetCounts, type DesignInputs, type Style } from '../../shared/design';
 import { StatusBar, useVault } from './MainPool';
 import { MAIN_POOL_OPEN, MANAGER_FACTORY, VAULT } from './main-pool';
+import { navigate } from './route';
 
 // One worked example: a 0.2 ETH NFT, 20 small Shapes, 15% markup, 0.0005 ETH mint fee and 1 gwei basefee.
 const EXAMPLE: DesignInputs = {
@@ -62,8 +63,8 @@ function HiwTabs({ main }: { main: boolean }) {
   if (!VAULT) return null;
   return (
     <nav className="tabs sub" aria-label="How it works">
-      <button aria-current={main ? undefined : 'page'} onClick={() => { location.hash = 'how'; }}>Community pools</button>
-      <button aria-current={main ? 'page' : undefined} onClick={() => { location.hash = 'how-main'; }}>
+      <button aria-current={main ? undefined : 'page'} onClick={() => navigate('/how')}>Community pools</button>
+      <button aria-current={main ? 'page' : undefined} onClick={() => navigate('/how/main')}>
         Main pool{!MAIN_POOL_OPEN && <span className="tab-tag">Coming soon</span>}
       </button>
     </nav>
@@ -71,7 +72,7 @@ function HiwTabs({ main }: { main: boolean }) {
 }
 
 export function HowItWorks({ onDesign }: { onDesign: () => void }) {
-  useEffect(() => { document.getElementById(location.hash.slice(1))?.scrollIntoView(); }, []);
+  useEffect(() => { if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView(); }, []);
   const counts = presetCounts('balanced', EXAMPLE, SMALL);
   const { ev, view, list } = groups(counts);
   const econ = economics(counts, EXAMPLE);

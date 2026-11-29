@@ -153,7 +153,7 @@ function Soon({ title, lead }: { title: string; lead: string }) {
       <main className="page">
         <h1 className="title">{title}</h1>
         <p className="lead">{lead}</p>
-        <a className="disclose" href="#how-main">How the main pool works ▾</a>
+        <a className="disclose" href="/how/main">How the main pool works ▾</a>
       </main>
     </>
   );
@@ -182,7 +182,7 @@ function Compare({ v, hasManager, setTab }: { v?: Vault; hasManager: boolean; se
       <div className="intro">
         <h1 className="title">FWA's main pool</h1>
         <p className="lead">Your ETH builds 0.06 ETH Shape packs and lists them on the main pool with ETH backing. When a buyer keeps a pack, the backing comes back and a new pack is built. When a buyer bids instead, the pack comes back and is listed again.</p>
-        <a className="disclose" href="#how-main">How the main pool works ▾</a>
+        <a className="disclose" href="/how/main">How the main pool works ▾</a>
       </div>
       <div className="compare">
         <div />
@@ -271,7 +271,7 @@ function VaultPage({ vault, me }: { vault: ReturnType<typeof useVault>; me?: Add
               <li>Deposits and redemptions wait for the next checkpoint, which runs once every 12 hours in FWA's quiet window and prices them all at once.</li>
               <li>Until its checkpoint, a deposit can be cancelled for a full refund.</li>
               <li>A redemption locks shares. Each checkpoint fills it from the vault's free ETH; the rest stays invested until it is filled. Filled ETH is yours to claim.</li>
-              <li><a className="link" href="#how-main">More in How it works</a></li>
+              <li><a className="link" href="/how/main">More in How it works</a></li>
             </ol>
           )}
           <Group title="Your position" desc="Shares can't be transferred. Redeem them for ETH at a checkpoint.">
