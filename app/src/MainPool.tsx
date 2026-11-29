@@ -1229,7 +1229,7 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => exitWork('Turn packs into ETH', 'liquidate', 16n)}>Turn into ETH</button>
             </SRow>
           </>}
-          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}.` : 'Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas.'} value={String(m.book.listed)}>
+          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.` : 'Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.'} value={String(m.book.listed)}>
             <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Send packs to your wallet', [
               ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [m.exit.ids] })],
               ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(m.exit.ids.length)] })],
