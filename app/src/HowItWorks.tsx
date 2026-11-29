@@ -3,7 +3,8 @@ import { parseEther } from 'viem';
 import { BY_VALUE, DENOMS, V1_ECONOMICS, capitalOf, economics, evaluate, maxSurchargeOf, prizeLabel, reserveBreakdownAt, restockFeeAt, type Counts } from '../../shared/planner';
 import { ethNeeded, playerView, presetCounts, type DesignInputs, type Style } from '../../shared/design';
 import { StatusBar, useVault } from './MainPool';
-import { MAIN_POOL_OPEN, MANAGER_FACTORY, VAULT } from './main-pool';
+import { MAIN_POOL_OPEN, MANAGER_FACTORY, MANAGER_PARAMS, VAULT } from './main-pool';
+import { MAX_UNITS, MIN_UNITS } from '../../shared/manager-design';
 import { navigate } from './route';
 
 // One worked example: a 0.2 ETH NFT, 20 small Shapes, 15% markup, 0.0005 ETH mint fee and 1 gwei basefee.
@@ -60,7 +61,7 @@ function Bar({ parts }: { parts: { label: string; share: number; style: CSSPrope
 
 /** Tabs between the two How it works pages; community pools and the main pool are separate products. */
 function HiwTabs({ main }: { main: boolean }) {
-  if (!VAULT) return null;
+  if (!VAULT && !MANAGER_FACTORY) return null;
   return (
     <nav className="tabs sub" aria-label="How it works">
       <button aria-current={main ? undefined : 'page'} onClick={() => navigate('/how')}>Community pools</button>
@@ -90,7 +91,7 @@ export function HowItWorks({ onDesign }: { onDesign: () => void }) {
     <>
     <HiwTabs main={false} />
     <main className="page hiw">
-      {VAULT && <p className="note hiw-switch">Pools a creator designs and runs with their own prizes.</p>}
+      {(VAULT || MANAGER_FACTORY) && <p className="note hiw-switch">Pools a creator designs and runs with their own prizes.</p>}
       <h1 className="title">How it works</h1>
       <p className="lead">A pool is a prize inventory on FWA. Players pay a draw price and win one prize at random. You put in ETH and, optionally, your NFTs; keepers restock prizes from the pool's operating ETH.</p>
       <p className="note" style={{ marginTop: 10 }}>Every number below comes from one example: a 0.2 ETH NFT, the Balanced style at 20 small Shapes, and a 15% markup.</p>
@@ -202,58 +203,99 @@ const FAQ: [string, string][] = [
   ['Can I change the design later?', "Yes. Prices & mix shows the current pool next to your changes before you save. A new markup applies to Shape prizes listed after the change; prizes already listed keep their price."],
 ];
 
-/** The main pool page: what the shared vault and personal managers do with ETH. Live figures come from the vault. */
+/** The main pool page: personal managers (live) and the shared vault (when configured). Manager figures are MANAGER_PARAMS. */
 export function HowItWorksMain() {
   const { data: v } = useVault();
-  const backing = v?.edge[2] ? `about ${eth(v.edge[1], 4)} ETH` : 'an amount set from FWA\'s live fees';
+  const p = MANAGER_PARAMS;
+  const ratio = (p.backingRatioBps / 10_000).toFixed(2);
+  let n = 0;
+  const sec = (title: string) => <h2 className="h3">{++n}. {title}</h2>;
   return (
     <>
     <HiwTabs main />
-    {!MAIN_POOL_OPEN && <StatusBar head="Not open yet." body={`The shared vault${MANAGER_FACTORY ? ' and personal managers are' : ' is'} coming soon.`} />}
+    {!MAIN_POOL_OPEN && <StatusBar head="Not open yet." body="The main pool is coming soon." />}
     <main className="page hiw">
-      <p className="note hiw-switch">Listing on FWA's main pool through the shared vault{MANAGER_FACTORY ? ' or a personal manager' : ''}.</p>
+      <p className="note hiw-switch">Listing Shape packs on FWA's main pool with your own ETH.</p>
       <h1 className="title">How the main pool works</h1>
-      <p className="lead">The shared vault{MANAGER_FACTORY ? ' and personal managers' : ''} put ETH to work on FWA's main pool. Each builds Shape packs and lists them with ETH backing.</p>
+      <p className="lead">A personal manager is a contract that only you control. It turns your ETH into Shape packs, lists them on FWA's main pool with ETH backing, and earns a share of every draw.{VAULT ? ' The shared vault runs the same strategy for many holders at once.' : ''}</p>
 
       <section className="hiw-sec">
-        <h2 className="h3">1. The pack</h2>
-        <p className="hiw-p">Each pack is one 0.05 ETH Shape and one 0.01 ETH Shape, minted straight into a ShapePack: <b>0.06 ETH</b> of Shapes that redeem for exactly that ETH.</p>
+        {sec('The pack')}
+        <p className="hiw-p">A pack is one token holding Shapes, minted straight into a ShapePack from the fewest 0.1, 0.05 and 0.01 ETH Shapes: a 0.03 ETH pack is three 0.01 Shapes, a 0.06 ETH pack one 0.05 and one 0.01. It redeems for exactly the ETH inside. You choose the mix: how many packs of each size, from {eth(BigInt(MIN_UNITS) * 10n ** 16n, 2)} to {eth(BigInt(MAX_UNITS) * 10n ** 16n, 2)} ETH. Every Shape minted pays the Shapes mint fee to the Shapes creator.</p>
       </section>
 
       <section className="hiw-sec">
-        <h2 className="h3">2. Listing with backing</h2>
-        <p className="hiw-p">A pack is listed on FWA's main pool with <b>{backing}</b> of backing. While it is listed it earns a share of every acquisition fee on the pool. Backing is set so that a buyer who draws the pack does better keeping it than taking FWA's bid.</p>
+        {sec('Listing with backing')}
+        <p className="hiw-p">Each pack is listed with backing of <b>{ratio}×</b> its value by default: a 0.03 ETH pack posts {eth(3n * 10n ** 16n * BigInt(p.backingRatioBps) / 10_000n, 4)} ETH. You can set 1.06× to 1.09× in Settings. Lower backing comes up more often; below 1.06× a kept pack loses money, and above 1.09× FWA's token bid pays a buyer more than keeping.</p>
       </section>
 
       <section className="hiw-sec">
-        <h2 className="h3">3. Keep or bid</h2>
-        <p className="hiw-p">When FWA selects a pack, the buyer chooses. <b>Keep</b>: the buyer takes the pack, the backing comes back less FWA's settlement fee, and a new pack is built. <b>Bid</b>: the buyer takes FWA's bid instead, which is paid from the backing; the pack comes back and is listed again.</p>
+        {sec('Draw fees')}
+        <p className="hiw-p">Every draw on the main pool pays an acquisition fee, and FWA splits it equally among all listed packs, picked or not. Fees build up at FWA. <b>Collect</b> on your manager's page moves them into the manager, where you can withdraw them. Keepers also collect them when the manager needs the ETH.</p>
+        <p className="hiw-p">FWA also pays token rewards to listings. The manager claims and burns them; they are never sold or paid out.</p>
       </section>
 
       <section className="hiw-sec">
-        <h2 className="h3">4. The shared vault's checkpoints</h2>
-        <p className="hiw-p">Holders own shares that can't be transferred. Deposits and redemptions wait for the next <b>checkpoint</b>, which runs at most once every 12 hours, in FWA's quiet window, and prices them together.</p>
-        <p className="hiw-p">A deposit can be cancelled for a full refund until it is priced. A redemption locks shares; each checkpoint fills it from the vault's free ETH and the rest stays invested until filled. Filled ETH waits for you to <b>claim</b> it.</p>
+        {sec('When a pack is picked')}
+        <p className="hiw-p">FWA picks a listing at random, in proportion to 1 ÷ its backing. The buyer chooses:</p>
+        <ol className="hiw-cycle">
+          <li><b>Keep</b><span>The buyer takes the pack. Its backing comes back to the manager, less FWA's fee, and a new pack is built in its place.</span></li>
+          <li><b>Bid</b><span>The buyer takes FWA's ETH bid instead, paid from the backing. The pack comes back to the manager and is listed again with new backing.</span></li>
+        </ol>
+        <p className="note">If nobody chooses in time, FWA settles it as a keep.</p>
       </section>
 
-      {MANAGER_FACTORY && (
+      <section className="hiw-sec">
+        {sec('Keepers')}
+        <p className="hiw-p">Keepers build, list and sync your packs. Each call is paid from the manager's ETH: the gas it used, priced at no more than {Number(p.gasCeiling) / 1e9} gwei, plus {eth(p.workFee, 5)} ETH. Paid work stays within a {eth(p.routineCap, 2)} ETH budget that refills {eth(p.routineRate, 2)} ETH a day. When gas is above {Number(p.gasCeiling) / 1e9} gwei keepers wait; you can build and list yourself at any time and pay your own gas.</p>
+        <p className="hiw-p">The manager keeps a <b>{eth(p.reserve, 4)} ETH</b> reserve for keeper pay. Withdraw takes the spare ETH by default; taking more leaves packs unbuilt or keepers unpaid.</p>
+      </section>
+
+      <section className="hiw-sec">
+        {sec('Your controls')}
+        <ul className="hiw-p">
+          <li><b>Packs:</b> change the mix. New counts are built from the manager's ETH; add ETH if it is short.</li>
+          <li><b>Withdraw:</b> idle ETH and collected fees, at any time. Only you can withdraw; the factory that created the manager has no access.</li>
+          <li><b>Mint fee:</b> if the Shapes mint fee rises above the one you accepted, building stops until you accept the new fee.</li>
+          <li><b>Send packs to your wallet:</b> unlist packs and receive them as tokens.</li>
+          <li><b>Exit mode:</b> pauses listing. From Settings you unlist every pack and turn it into ETH, paying the gas. The top-ranked pack pays FWA a 1% fee to leave within 12 h of taking the top spot. A pack a buyer has drawn waits for FWA to settle it. Listing stays paused until you resume it.</li>
+        </ul>
+      </section>
+
+      {VAULT && (
         <section className="hiw-sec">
-          <h2 className="h3">5. Personal managers</h2>
-          <p className="hiw-p">A manager runs the same strategy with only your ETH, in a contract only you can withdraw from. The factory that created it keeps no control. There are no shares or checkpoints: idle ETH can be withdrawn at any time.</p>
-          <p className="hiw-p"><b>Exit mode</b> pauses listing. From Settings you then unlist every pack and turn it into ETH, paying the gas. Your top-ranked pack can leave FWA without its 1% fee 12 h after taking the top spot. A pack a buyer has already drawn returns once FWA settles it. You can leave exit mode later; listing stays paused until you resume it.</p>
+          {sec("The shared vault")}
+          <p className="hiw-p">Holders own shares that can't be transferred. Deposits and redemptions wait for the next <b>checkpoint</b>, which runs at most once every 12 hours, in FWA's quiet window, and prices them together.</p>
+          <p className="hiw-p">A deposit can be cancelled for a full refund until it is priced. A redemption locks shares; each checkpoint fills it from the vault's free ETH and the rest stays invested until filled. Filled ETH waits for you to <b>claim</b> it. {v && v.requestCharge > 0n ? `Each request pays a ${eth(v.requestCharge, 6)} ETH charge toward its checkpoint.` : 'Each request pays a charge toward its checkpoint.'}</p>
         </section>
       )}
 
       <section className="hiw-sec">
-        <h2 className="h3">{MANAGER_FACTORY ? '6' : '5'}. Costs</h2>
-        <p className="hiw-p">Every Shape minted pays the Shapes mint fee, which goes to the Shapes creator. Keepers who build, list and sync packs are paid from the account's own ETH, within budgets that refill daily. {v ? (v.requestCharge > 0n ? `A vault deposit or redemption request pays a ${eth(v.requestCharge, 6)} ETH request charge toward its checkpoint` : 'Vault requests pay a request charge toward their checkpoint') : 'Vault requests pay a request charge toward their checkpoint'}, and a deposit's building and listing charge stays in the vault. There is no vault fee and no factory fee.</p>
+        {sec('Costs')}
+        <p className="hiw-p">Shapes mint fees, FWA's fees on picks and bids, and keeper pay. There is no manager fee and no factory fee.</p>
       </section>
 
       <section className="hiw-sec">
-        <h2 className="h3">{MANAGER_FACTORY ? '7' : '6'}. Risks</h2>
-        <p className="hiw-p">Results quoted for the main pool are model results, not forecasts. Small amounts have a wide loss tail: with few packs the outcome is mostly the luck of which listings are drawn and whether buyers keep or bid. FWA's owner can change fees and settings, and its conditions can pause new investment; withdrawals and redemptions continue.</p>
+        {sec('Risks')}
+        <p className="hiw-p">Earnings depend on how many draws the main pool gets and on which packs are picked. With few packs the outcome is mostly luck: a run of picks before many fees have built up can cost more than the fees earned. FWA's owner can change fees and settings, and its conditions can pause new listings; withdrawals continue.</p>
+      </section>
+
+      <section className="hiw-sec">
+        <h2 className="h3">Questions</h2>
+        <div className="hiw-faq">
+          {MAIN_FAQ.map(([q, a]) => <details key={q}><summary>{q}</summary><p>{a}</p></details>)}
+        </div>
       </section>
     </main>
     </>
   );
 }
+
+const MAIN_FAQ: [string, string][] = [
+  ['Who controls my manager?', 'Only the wallet that created it. It can withdraw ETH and packs, change settings and hand ownership to another address. The factory that created it and the keepers cannot withdraw anything; keepers can only do the routine work they are paid for.'],
+  ['Where do earnings come from?', "Draw fees: every draw's acquisition fee is split equally among all listings. A kept pack also returns its backing, less FWA's fee, for a pack that cost its value plus the mint fees. A bid costs the backing but returns the pack."],
+  ['Can I lose money?', 'Yes. Mint fees, FWA fees, keeper pay and bids are costs, and a manager with few packs can be picked several times before it has earned much. Packs redeem for exactly their Shapes, so the ETH inside them is not at risk from price changes.'],
+  ['How do I get my ETH back?', 'Withdraw takes idle ETH at any time. Collect moves draw fees into the manager first. For the ETH in listed packs, use exit mode in Settings to unlist them and turn them into ETH, or send the packs to your wallet.'],
+  ['What if gas is high?', 'Keepers wait until gas falls below the ceiling, and the page says so. Packs already listed keep earning. You can build and list yourself at any time and pay your own gas.'],
+  ['What happens to FWA token rewards?', 'The manager claims and burns them. They are never valued, sold or paid out.'],
+];
