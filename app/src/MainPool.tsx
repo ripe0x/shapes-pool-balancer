@@ -19,6 +19,7 @@ import {
   MAIN_POOL_OPEN, MANAGER_CREATED, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
+  collectCalls,
 } from './main-pool';
 
 export type MainTab = 'overview' | 'vault' | 'manager';
@@ -1047,6 +1048,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
           <div className="kvs">
             <div className="kv"><span className="k">Kept by buyers, then rebuilt</span><span>{m.keeps}</span></div>
             <div className="kv"><span className="k">Bid back, then relisted</span><span>{m.bids}</span></div>
+            <div className="kv"><span className="k">Draw fees earned</span><span>{eth(m.feesEarned, 5)} ETH</span></div>
             <div className="kv"><span className="k">Paid to keepers</span><span>{signedEth(-m.keeperPay)} ETH</span></div>
             <div className="kv"><span className="k">FWA token rewards burned, not paid out</span><span>{eth(m.tokensBurned, 2)} FWA</span></div>
           </div>
@@ -1114,7 +1116,13 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
               <button className="btn" disabled={!!tx.busy || !value || value > m.balance} onClick={() => value && tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, value] })]).then((ok) => ok && setMode(undefined))}>Withdraw {amount || '0'} ETH</button>
             </div>
           )}
-          <p className="foot">ETH in listed packs comes back when they are picked, or through exit mode in Settings.</p>
+          {m.book.fees > 0n && <div className="kvs" style={{ marginTop: 16 }}>
+            <div className="kv"><span className="k">Draw fees at FWA, not yet collected</span><span>{eth(m.book.fees, 5)} ETH</span></div>
+          </div>}
+          {owner && m.book.fees > 0n && <div className="acts">
+            <button className="btn sec" disabled={!!tx.busy} onClick={() => tx.send(`Collect ${eth(m.book.fees, 5)} ETH`, collectCalls(m.book).map((ids) => () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'harvest', args: [ids, 0n] })))}>Collect {eth(m.book.fees, 5)} ETH</button>
+          </div>}
+          <p className="foot">ETH in listed packs comes back when they are picked, or through exit mode in Settings.{m.book.fees > 0n ? ' Collected fees join the ETH you can withdraw.' : ''}</p>
         </div>
 
         <div className="blk">
@@ -1123,7 +1131,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
           <div className="kvs">
             <div className="kv"><span className="k">Listed packs, Shapes and backing</span><span>{eth(m.book.inListed, 5)} ETH</span></div>
             {m.book.inBought > 0n && <div className="kv"><span className="k">Bought packs, waiting on keep or bid</span><span>{eth(m.book.inBought, 5)} ETH</span></div>}
-            {m.book.fees > 0n && <div className="kv"><span className="k">Draw fees earned, not yet collected</span><span>{eth(m.book.fees, 5)} ETH</span></div>}
+            {m.book.fees > 0n && <div className="kv"><span className="k">Draw fees at FWA, not yet collected</span><span>{eth(m.book.fees, 5)} ETH</span></div>}
             <div className="kv"><span className="k">Not in packs</span><span>{eth(m.balance, 5)} ETH</span></div>
           </div>
           <p className="foot">Withdrawn to date: {eth(m.withdrawn, 5)} ETH.</p>
