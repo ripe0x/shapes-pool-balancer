@@ -27,6 +27,7 @@ import { setupListingLimit, setupListingWaits } from '../../shared/listing';
 import { AutomaticPauses, LegacyKeeperPay, LegacyTag, Maintenance, SRow, poolGeneration, readKeeper, readProductLimits } from './PoolSettings';
 import { FILL_GATE_DEFAULT_BPS, INITIAL_LIMITS, markupAllowed, markupSliderRange, prizeLimit, refillPerDay } from './limits';
 import { LEGACY_FACTORIES, legacyEconomics, legacyFactory } from '../../shared/legacy';
+import { currentPath, legacyPath, navigate } from './route';
 
 const SHAPES: Address = '0x6fE9193276bF7aBCbEE44AB7aFd717d637D6FAf0';
 const FWA_FACTORY: Address = '0x8919814D825a5Af238cC04DE06b1C18c9eaA477C';
@@ -583,17 +584,18 @@ function statusLine(d: D): { head: string; body: string; act?: 'upkeep' | 'activ
 type Page = 'home' | 'list' | 'pool' | 'new' | 'main';
 // 'list' falls through to the Design page when disconnected or once the pool list loads empty.
 const LANDING: Page = MAIN_POOL_OPEN ? 'home' : 'list';
-// #how-<section> opens How it works at that section; #how-main is the main pool's page.
-/** A pool's permalink, #pool/0x…[/nfts|mix|settings]: opens that pool, with or without a wallet. */
-const poolRouteOf = (hash: string): { b: Address; tab: Tab } | undefined => {
-  const m = /^#pool\/(0x[0-9a-fA-F]{40})(?:\/(overview|nfts|mix|settings))?$/.exec(hash);
+// Old #route links are rewritten to their path before the first render reads it.
+{ const to = legacyPath(location.hash); if (to) history.replaceState(null, '', to); }
+/** A pool's permalink, /pool/0x…[/nfts|mix|settings]: opens that pool, with or without a wallet. */
+const poolRouteOf = (path: string): { b: Address; tab: Tab } | undefined => {
+  const m = /^\/pool\/(0x[0-9a-fA-F]{40})(?:\/(overview|nfts|mix|settings))?$/.exec(path);
   return m ? { b: getAddress(m[1]), tab: (m[2] ?? 'overview') as Tab } : undefined;
 };
-const poolHash = (b: Address, tab: Tab) => `pool/${b}${tab === 'overview' ? '' : `/${tab}`}`;
-const helpOf = (hash: string) => (hash === '#how-main' ? 'how-main' : /^#how(-[a-z]+)?$/.test(hash) ? 'how' : undefined);
-/** The main pool tab a hash route names, or undefined when it names none. */
-const routeOf = (hash: string): MainTab | undefined => {
-  const m = /^#main(?:\/(vault|manager))?$/.exec(hash);
+const poolPath = (b: Address, tab: Tab) => `/pool/${b}${tab === 'overview' ? '' : `/${tab}`}`;
+const helpOf = (path: string) => (path === '/how/main' ? 'how-main' : path === '/how' ? 'how' : undefined);
+/** The main pool tab a path names, or undefined when it names none. */
+const routeOf = (path: string): MainTab | undefined => {
+  const m = /^\/main(?:\/(vault|manager))?$/.exec(path);
   return m ? mainTabFor((m[1] as MainTab | undefined) ?? 'overview') : undefined;
 };
 
@@ -603,41 +605,49 @@ export function App() {
   const pub = usePublicClient();
   const [mine, setMine] = useState<Address[]>([]);
   const [names, setNames] = useState<Record<string, string>>({});
-  const [selected, setSelected] = useState<Address | undefined>(() => poolRouteOf(location.hash)?.b);
+  const [selected, setSelected] = useState<Address | undefined>(() => poolRouteOf(currentPath())?.b);
   // The pool just created on this visit: its page says so while its data loads.
   const [justCreated, setJustCreated] = useState<Address>();
   // Everyone lands on Home (Community pools until the main pool opens), except a pool creation in progress (or a connect
   // from the Design preview), which resumes.
-  const [page, setPage] = useState<Page>(() => (loadDraft()?.creation ? 'new' : poolRouteOf(location.hash) ? 'pool' : routeOf(location.hash) ? 'main' : LANDING));
-  const [mainTab, setMainTab] = useState<MainTab>(() => routeOf(location.hash) ?? 'overview');
-  const [tab, setTab] = useState<Tab>(() => poolRouteOf(location.hash)?.tab ?? 'overview');
+  const [page, setPage] = useState<Page>(() => (loadDraft()?.creation ? 'new' : poolRouteOf(currentPath()) ? 'pool' : routeOf(currentPath()) ? 'main' : LANDING));
+  const [mainTab, setMainTab] = useState<MainTab>(() => routeOf(currentPath()) ?? 'overview');
+  const [tab, setTab] = useState<Tab>(() => poolRouteOf(currentPath())?.tab ?? 'overview');
   const [prereq, setPrereq] = useState<{ creation: boolean; impl: boolean }>();
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [poolAddress, setPoolAddress] = useState('');
   const [openingAddress, setOpeningAddress] = useState(false);
   const [addressError, setAddressError] = useState<string>();
-  // How it works lives at #how and #how-main, and the main pool at #main, #main/vault and #main/manager, so each can be
+  // How it works lives at /how and /how/main, and the main pool at /main, /main/vault and /main/manager, so each can be
   // linked to and the back button leaves it.
-  const [help, setHelpState] = useState(() => helpOf(location.hash));
+  const [help, setHelpState] = useState(() => helpOf(currentPath()));
   useEffect(() => {
     const h = () => {
-      const on = helpOf(location.hash);
-      const tab = routeOf(location.hash);
-      const pool = poolRouteOf(location.hash);
+      const on = helpOf(currentPath());
+      const tab = routeOf(currentPath());
+      const pool = poolRouteOf(currentPath());
       setHelpState(on);
       if (pool) { setSelected(pool.b); setTab(pool.tab); setPage('pool'); return; }
       if (tab) { setPage('main'); setMainTab(tab); } else if (!on) setPage((p) => (p === 'main' ? LANDING : p));
       window.scrollTo(0, 0);
     };
-    window.addEventListener('hashchange', h);
-    return () => window.removeEventListener('hashchange', h);
+    // Same-origin links to a path route in place instead of reloading the app.
+    const click = (e: MouseEvent) => {
+      const a = (e.target as Element | null)?.closest?.('a[href^="/"]') as HTMLAnchorElement | null;
+      if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || a.target) return;
+      e.preventDefault();
+      navigate(a.getAttribute('href')!);
+    };
+    window.addEventListener('popstate', h);
+    document.addEventListener('click', click);
+    return () => { window.removeEventListener('popstate', h); document.removeEventListener('click', click); };
   }, []);
   const go = (p: Page, t: MainTab = 'overview') => {
     const tab = mainTabFor(t);
-    const hash = p === 'main' ? (tab === 'overview' ? 'main' : `main/${tab}`) : '';
+    const path = p === 'main' ? (tab === 'overview' ? '/main' : `/main/${tab}`) : '/';
     setHelpState(undefined); setPage(p); setMainTab(tab);
-    if (location.hash.replace(/^#/, '') !== hash) location.hash = hash;
+    if (location.pathname !== path || location.hash) history.pushState(null, '', path);
     window.scrollTo(0, 0);
   };
 
@@ -690,7 +700,7 @@ export function App() {
   const reload = useCallback(() => { setLoadFailed(false); loadMine().catch(() => setLoadFailed(true)); }, [loadMine]);
   // A wallet change leaves an open pool, unless its permalink is in the address bar.
   useEffect(() => {
-    const linked = poolRouteOf(location.hash)?.b;
+    const linked = poolRouteOf(currentPath())?.b;
     setLoaded(false);
     setPage((p) => (loadDraft()?.creation ? 'new' : p === 'pool' && !linked ? 'list' : p));
     setSelected(linked);
@@ -711,9 +721,9 @@ export function App() {
   // The address bar carries the open pool's permalink, and drops it once the pool is left.
   useEffect(() => {
     if (view === 'pool' && selected) {
-      const want = `#${poolHash(selected, tab)}`;
-      if (location.hash !== want) history.replaceState(null, '', want);
-    } else if (poolRouteOf(location.hash)) history.replaceState(null, '', location.pathname + location.search);
+      const want = poolPath(selected, tab);
+      if (location.pathname !== want) history.replaceState(null, '', want);
+    } else if (poolRouteOf(currentPath())) history.replaceState(null, '', '/');
   }, [view, selected, tab]);
   const community = view === 'list' || view === 'pool' || view === 'new';
   // The design page never waits on pool discovery: a discovery reload (a wallet event) must not unmount it mid-creation.
@@ -739,7 +749,7 @@ export function App() {
         <nav className="topnav" aria-label="Main">
           <button aria-current={!help && community ? 'page' : undefined} onClick={toCommunity}>Community pools</button>
           {(VAULT || MANAGER_FACTORY) && <button aria-current={!help && view === 'main' ? 'page' : undefined} onClick={() => go('main')}>Main pool</button>}
-          <button aria-current={help ? 'page' : undefined} onClick={() => { location.hash = 'how'; }}>How it works</button>
+          <button aria-current={help ? 'page' : undefined} onClick={() => navigate('/how')}>How it works</button>
         </nav>
         {!isConnected && (
           <div className="right">
@@ -917,7 +927,7 @@ function PoolView({ balancer, me, tab, setTab, onBack, created }: { balancer: Ad
             <div className="ph-meta">
               <span className="mono">{d.balancer}</span>
               <button className="link quiet" onClick={() => navigator.clipboard?.writeText(d.balancer)}>Copy address</button>
-              <button className="link quiet" onClick={() => navigator.clipboard?.writeText(`${location.origin}${location.pathname}#${poolHash(d.balancer, 'overview')}`)}>Copy link</button>
+              <button className="link quiet" onClick={() => navigator.clipboard?.writeText(`${location.origin}${poolPath(d.balancer, 'overview')}`)}>Copy link</button>
               <a href={FWA_POOL_URL(d.pool)} target="_blank" rel="noreferrer">Pool on FWA ↗</a>
               <LegacyTag legacy={d.legacy} />
             </div>
@@ -1899,7 +1909,7 @@ function DesignEditor({ d, tx, mode, me, create }: DesignProps) {
             <li>A Shape is a token that holds a fixed amount of ETH, from 0.01 to 100. The winner can redeem it for that ETH.</li>
             <li>Your ETH buys the Shapes. When one is won, upkeep uses available operating ETH and collected sales to replace it. A shortage can delay replenishment.</li>
             <li>{d.creatorFeeAccounting ? 'Markup and mix set the automatic creator fee. The first 10 markup points stay with the bankroll. Curated NFTs carry no markup.' : d.profitAccounting ? 'Shape markup changes listing prices. Earned creator proceeds remain subject to costs and restocking reserves. Curated NFTs carry no markup.' : 'Shape markup changes listing prices. Your earnings are what the markup brings in above 10%; the rest of each sale stays in the pool to restock it. Curated NFTs carry no markup.'}</li>
-            <li><a className="link" href="#how">More in How it works</a></li>
+            <li><a className="link" href="/how">More in How it works</a></li>
           </ol>
         )}
 
@@ -1949,7 +1959,7 @@ function DesignEditor({ d, tx, mode, me, create }: DesignProps) {
             <div className="rule">
               <div className="ctl-row"><label className="ctl" htmlFor="markup">Shape markup</label><span className="big-v">{markup}%</span></div>
               <input id="markup" type="range" min={markupRange.min} max={markupRange.max} step={0.25} value={markup} onChange={(e) => setMarkup(Number(e.target.value))} />
-              <p className="note">Added to each Shape's listing price; your earnings come from it. Each price also includes a restocking charge that follows gas. <a className="link" href="#how-restock">How it works</a></p>
+              <p className="note">Added to each Shape's listing price; your earnings come from it. Each price also includes a restocking charge that follows gas. <a className="link" href="/how#how-restock">How it works</a></p>
               {has && <p className="note" style={{ marginTop: 6 }}>A markup change applies to Shapes listed after it. Listed prizes keep their price.</p>}
             </div>
           </div>
