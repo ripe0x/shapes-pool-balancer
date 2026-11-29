@@ -15,8 +15,8 @@ import {
   type PackMix, type PackStyle,
 } from '../../shared/manager-design';
 import {
-  MAIN_POOL_OPEN, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
-  depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
+  MAIN_POOL_OPEN, MANAGER_CREATED, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
+  buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
 } from './main-pool';
 
@@ -844,6 +844,7 @@ function ManagerPage({ manager, v, me, count, index, setIndex }: { manager: Addr
       </div>
       <ManagerStatus m={m} cost={cost} />
       <TxLine tx={tx} />
+      {tab === 'overview' && <ManagerSetup m={m} manager={manager} owner={owner} tx={tx} setTab={setTab} />}
       {error && <p className="txline bad">{error}</p>}
       {!owner && <p className="txline">You are not the manager's owner. Changes need the owner's wallet.</p>}
       {tab === 'overview' && <ManagerOverview m={m} manager={manager} me={me} owner={owner} tx={tx} setTab={setTab} />}
@@ -876,6 +877,112 @@ function useTargetFunding(m: LiveManager) {
   return { target, toBuild, missing: sizesOf(toBuild).reduce((t, u) => t + toBuild[u], 0), needed, short };
 }
 
+/** The owner's own build run: relist returned packs first (a build may not spend their booked backing), then
+ *  build each size up to its count. Backings are the manager's own targets, read live (edge, relistEdgeFor), so the
+ *  owner lists exactly as a keeper would. Returns undefined when nothing needs building or listing. */
+function useOwnerBuild(m: LiveManager, manager: Address, tx: ManagerTx) {
+  const pub = usePublicClient();
+  const target = decodeMix(m.design);
+  const calls = buildCalls(target, m.held, MAX_BUILD_BATCH);
+  const idle = m.book.idle;
+  if (!pub || m.exiting || m.listingPaused || (calls.length === 0 && idle === 0)) return undefined;
+  const B = { address: manager, abi: packManagerAbi } as const;
+  const read = <T,>(functionName: string, args: unknown[] = []) => pub.readContract({ ...B, functionName: functionName as never, args: args as never }) as Promise<T>;
+  const hash = () => read<`0x${string}`>('configurationHash');
+  const steps: [string, () => Promise<`0x${string}`>][] = [];
+  if (idle > 0) steps.push([`List ${idle} returned pack${idle === 1 ? '' : 's'}`, async () => {
+    const n = Number(await read<bigint>('idlePackCount'));
+    // `list` relists from the end of the idle list.
+    const ids = await Promise.all(Array.from({ length: Math.min(n, MAX_LIST_BATCH) }, (_, i) => read<bigint>('idlePackAt', [BigInt(n - 1 - i)])));
+    const proposals = await Promise.all(ids.map(async (id) => {
+      const [, backing, ok] = await read<readonly [bigint, bigint, boolean]>('relistEdgeFor', [id]);
+      if (!ok) throw new Error("FWA's terms don't allow relisting right now.");
+      return backing;
+    }));
+    return tx.write({ ...B, functionName: 'list', args: [proposals, 0n, await hash()] });
+  }]);
+  for (const c of calls) steps.push([`Build ${c.count} ${sizeLabel(c.units)}${c.count === 1 ? '' : 's'}`, async () => {
+    const [, backing, ok] = await read<readonly [bigint, bigint, boolean]>('edge', [BigInt(c.units)]);
+    if (!ok) throw new Error("FWA's terms don't allow new packs right now.");
+    return tx.write({ ...B, functionName: 'build', args: [BigInt(c.units), Array<bigint>(c.count).fill(backing), 0n, await hash()] });
+  }]);
+  const label = 'Build and list now';
+  return { label, run: () => tx.send(label, steps), busy: !!tx.busy };
+}
+const MAX_BUILD_BATCH = 4;  // VaultLib.MAX_BUILD_BATCH
+const MAX_LIST_BATCH = 8;   // VaultLib.MAX_LIST_BATCH
+
+/** After creation, until the target is first fully listed and before any pick: what happens next, as the community
+ *  pool's setup panel. Keepers build; the app does not, since build backings follow keeper-side proposal rules. */
+function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manager: Address; owner: boolean; tx: ManagerTx; setTab: (t: ManagerTab) => void }) {
+  const pub = usePublicClient();
+  const [created, setCreated] = useState<{ hash: `0x${string}`; at: number }>();  // at: block time, seconds
+  const { target, short: short_ } = useTargetFunding(m);
+  const total = packCount(target);
+  const listed = m.book.listed;
+  const show = !m.exiting && total > 0 && listed < total && m.keeps === 0 && m.bids === 0;
+  const own = useOwnerBuild(m, manager, tx);
+  useEffect(() => {
+    if (!show || !pub || !MANAGER_FACTORY) return;
+    let live = true;
+    Promise.all([
+      pub.getLogs({ address: MANAGER_FACTORY, event: MANAGER_CREATED, args: { manager }, fromBlock: m.deploymentBlock, toBlock: m.deploymentBlock }),
+      pub.getBlock({ blockNumber: m.deploymentBlock }),
+    ]).then(([logs, block]) => live && logs[0] && setCreated({ hash: logs[0].transactionHash!, at: Number(block.timestamp) })).catch(() => undefined);
+    return () => { live = false; };
+  }, [pub, manager, m.deploymentBlock, show]);
+  if (!show) return null;
+  const minutes = created ? Math.max(0, Math.floor((m.chainTime - created.at) / 60)) : undefined;
+  const gasHigh = m.baseFee > m.params.gasCeiling;
+  const stalled = short_ > 0n;
+  const waiting = m.listingPaused ? 'Listing is paused in Settings.'
+    : !m.edge[2] ? "FWA's terms don't allow new packs right now. The keeper builds them once they do."
+      : gasHigh ? `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above your ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Building resumes when gas falls.`
+        : undefined;
+  const working = !stalled && !waiting;
+  const url = created && chain.id === 1 ? `https://etherscan.io/tx/${created.hash}` : undefined;
+  const deposit = () => tx.send(`Add ${eth(short_, 5)} ETH`, [() => tx.transfer(manager, short_)]);
+  return <section className="setup">
+    <div>
+      <div className="ph">
+        <h2 className="page-t">Your manager is created</h2>
+        <span className={`cnt${stalled ? ' error' : ''}`}>{stalled ? 'Stopped at step 2' : 'Step 2 of 3'}</span>
+      </div>
+      <p className="pd">It holds your {eth(m.balance, 5)} ETH. Next, a keeper mints Shapes into your packs and lists them on FWA's main pool. Draws can pick your packs once they're listed.</p>
+      <div className={`pbar${stalled ? ' bad' : working ? ' active' : ''}`}><i style={{ width: `${Math.round(((1 + listed / total) / 3) * 100)}%` }} /></div>
+      <ol className="psteps setup-steps">
+        <li className="ps pend done"><span className="mk">✓</span><span className="lb">Manager created</span>
+          <span className="pst">Block {m.deploymentBlock.toLocaleString()}{created && <> · {url ? <a href={url} target="_blank" rel="noreferrer">{short(created.hash)} ↗</a> : short(created.hash)}</>}</span></li>
+        <li className={`ps pend ${stalled ? 'failed' : 'submitted'}`}>
+          <span className="mk">{stalled ? '✕' : '●'}</span>
+          <div>
+            <span className="lb">Building and listing your packs</span>
+            <div className={`pbar sm${working ? ' active' : ''}`}><i style={{ width: `${Math.round((listed / total) * 100)}%` }} /></div>
+            {stalled
+              ? <><span className="sb error">Needs {eth(short_, 5)} ETH more to build every pack in your target.</span>
+                {owner && <button className="btn" style={{ marginTop: 10 }} disabled={!!tx.busy} onClick={deposit}>{tx.busy ? 'Sending…' : `Add ${eth(short_, 5)} ETH`}</button>}</>
+              : <span className="sb">{waiting ?? <>A keeper builds and lists them, paid from the ETH you deposited, or you can build them now yourself. A new manager's first run catches up on recent FWA history, so a keeper usually takes a few minutes.{minutes !== undefined && minutes >= 30 && ' Taking longer than usual. Your ETH stays in the manager and you can withdraw it any time.'}</>}</span>}
+          </div>
+          <span className="pst">{listed} of {total}</span>
+        </li>
+        <li className="ps pend next"><span className="mk">○</span><span className="lb">Listed on FWA</span><span className="pst">Automatic, once built</span></li>
+      </ol>
+    </div>
+    <div className="setup-side">
+      <span className="lbl">WHILE YOU WAIT</span>
+      {owner && own && !stalled && <>
+        <button className={`btn${own.busy ? ' busy' : ''}`} disabled={own.busy} onClick={own.run}>{own.busy ? `${tx.busy}…` : own.label}</button>
+        <p className="note">Builds and lists from your wallet now; you pay the gas and the manager pays you its keeper rate.</p>
+      </>}
+      {minutes !== undefined && <p className="note">Created {minutes < 1 ? 'just now' : `${minutes} minute${minutes === 1 ? '' : 's'} ago`}.</p>}
+      <div className="setup-links">
+        <button className="link quiet" onClick={() => setTab('packs')}><span>Change your packs</span><span>Packs →</span></button>
+        <button className="link quiet" onClick={() => setTab('settings')}><span>Pause or exit</span><span>Settings →</span></button>
+      </div>
+    </div>
+  </section>;
+}
+
 /** The status line, with the target's funding once it is quoted. */
 function ManagerStatus({ m, cost }: { m: LiveManager; cost?: bigint }) {
   const f = useTargetFunding(m);
@@ -887,6 +994,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
   const [mode, setMode] = useState<'deposit' | 'claim'>();
   const [amount, setAmount] = useState('');
   const { target, toBuild, needed, short: short_, missing: missingPacks } = useTargetFunding(m);
+  const own = useOwnerBuild(m, manager, tx);
   const listed = listedBySize(m);
   const sizes = [...new Set([...sizesOf(target), ...Object.keys(listed).map(Number)])].sort((a, b) => a - b);
   const chance = (b: bigint) => shareOf(weightOf(b), m.pool.totalWeight);
@@ -909,7 +1017,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
         </div>
 
         <div className="blk">
-          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <button className="link" onClick={() => setTab('packs')}>Change packs</button>}</div>
+          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <span>{own && <button className="link" disabled={own.busy} onClick={own.run} style={{ marginRight: 16 }}>{own.busy ? `${tx.busy}…` : own.label}</button>}<button className="link" onClick={() => setTab('packs')}>Change packs</button></span>}</div>
           <p className="desc">Your target mix against what's listed on FWA now. Each draw picks one listing; packs with lower backing come up more often.</p>
           {items.length || missing.length ? <InventoryGrid items={items} missing={missing} /> : <p className="foot">No packs are listed on FWA right now.</p>}
           <div className="ptab" role="table" aria-label="Packs">
@@ -1078,6 +1186,12 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
   const busy = !!tx.busy;
   const control = (name: string, fn: string, args: unknown[]) => tx.send(name, [() => tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args } as never)]);
   const pub = usePublicClient();
+  // Backing as a multiple of pack value. Below 1.06x a keep loses money; above 1.09x FWA's token bid beats keeping (A9.10).
+  const [ratio, setRatio] = useState((m.params.backingRatioBps / 10_000).toFixed(2));
+  const ratioBps = Math.round(Number(ratio) * 10_000);
+  const ratioOk = ratio.trim() !== '' && ratioBps >= 10_600 && ratioBps <= 10_900;
+  const saveRatio = () => tx.send('Change backing', [async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setParams',
+    args: [{ ...m.params, backingRatioBps: ratioBps }, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)]);
   // Exit work is unpaid (minPay 0) and no keeper does it: the owner sends it and pays the gas.
   const exitWork = (name: string, fn: 'unlist' | 'liquidate', first: unknown) => tx.send(name, [async () => {
     const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
@@ -1115,12 +1229,24 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => exitWork('Turn packs into ETH', 'liquidate', 16n)}>Turn into ETH</button>
             </SRow>
           </>}
+          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.` : 'Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.'} value={String(m.book.listed)}>
+            <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Send packs to your wallet', [
+              ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [m.exit.ids] })],
+              ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(m.exit.ids.length)] })],
+            ])}>{tx.busy?.startsWith('Unlist packs') || tx.busy?.startsWith('Send packs') ? `${tx.busy}…` : `Send ${m.exit.ids.length} pack${m.exit.ids.length === 1 ? '' : 's'}`}</button>
+          </SRow>}
           <SRow label="Idle packs" desc="Takes unlisted packs to your wallet." value={String(m.book.idle)}>
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
           </SRow>
         </>)}
         {group('numbers', 'Numbers', 'The settings the manager was created with.', <>
-          <SRow label="Backing" value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`} />
+          <SRow label="Backing" desc="Keepers list each pack at this multiple of its value. New listings use it; listed packs keep theirs." value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`}
+            meta="Between 1.06× and 1.09×.">
+            {owner && <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <div className="field" style={{ width: 120 }}><input aria-label="Backing, multiple of pack value" type="number" min="1.06" max="1.09" step="0.01" value={ratio} onChange={(e) => setRatio(e.target.value)} /><span className="u">×</span></div>
+              <button className="btn sec" disabled={busy || !ratioOk || ratioBps === m.params.backingRatioBps} onClick={saveRatio}>{tx.busy?.startsWith('Change backing') ? 'Sending…' : 'Apply'}</button>
+            </div>}
+          </SRow>
           <SRow label="Operating reserve" value={`${eth(m.params.reserve, 5)} ETH`} />
           <SRow label="Pack sizes allowed" value={`${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
           <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily." value={budget(m.params.routineCap, m.params.routineRate, m.budget)} />
