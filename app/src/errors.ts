@@ -1,6 +1,11 @@
 import { BaseError, ContractFunctionRevertedError, decodeErrorResult, parseAbi } from 'viem';
 
-const FWA_ERRORS = parseAbi(['error WithdrawLocked()']);
+// FWA's errors, and the manager strategy libraries' (they revert by DELEGATECALL, so they are not in the account ABI).
+const FWA_ERRORS = parseAbi(['error WithdrawLocked()', 'error Amount()', 'error BadWitness()', 'error CatchUpFirst()',
+  'error InsufficientBacking()', 'error InvalidBacking()', 'error InvalidJournal()', 'error InvalidListing()',
+  'error MintFeeNotAccepted()', 'error NeedsPrune()', 'error Nothing()', 'error OutOfBounds()', 'error OutOfOrder()',
+  'error Paused()', 'error Payment()', 'error StaleAllocation()', 'error UnlistNotAllowed()', 'error UnusedPaidInput()',
+  'error WindingDown()', 'error WrongState()']);
 
 const ERRORS: Record<string, string> = {
   CreationPaused: 'public pool creation is paused',
@@ -23,6 +28,25 @@ const ERRORS: Record<string, string> = {
   PaymentUnavailable: 'keeper pay is unavailable; run maintenance yourself',
   MinimumPaymentNotMet: 'the offered payment is below the transaction minimum',
   KeeperBudgetExceeded: 'the pool payment allowance needs time to refill',
+  MintFeeNotAccepted: 'the Shapes mint fee rose; accept the new fee in Settings first',
+  ExplicitFeeAcceptanceRequired: 'the Shapes mint fee changes only through Accept in Settings',
+  ConfigurationChanged: 'the manager settings changed; refresh and try again',
+  Nothing: 'nothing to do right now (FWA may still be settling draws)',
+  InsufficientBacking: 'not enough ETH in the manager for that',
+  InvalidBacking: "FWA's terms don't allow that backing right now",
+  UnlistNotAllowed: 'that pack is still earning; use exit mode or send it to your wallet',
+  WindingDown: 'the manager is in exit mode',
+  Paused: 'new listings are paused in Settings',
+  BadBatch: 'that is more packs than your pack counts allow, or too many at once',
+  UnusedPaidInput: 'some packs in that request no longer qualify; refresh and try again',
+  Payment: 'that work is unpaid; send it with no minimum payment',
+  WrongState: 'that pack is not in a state that allows this; refresh and try again',
+  InvalidDesign: 'choose at least one pack',
+  InvalidPack: 'that pack cannot be used here',
+  Tracked: 'that pack is listed or held by the manager',
+  OutOfBounds: 'a setting is outside its allowed range',
+  StaleAllocation: 'FWA has moved since the last update; wait for the next keeper run',
+  CatchUpFirst: 'the manager needs a sync first; wait for the next keeper run',
 };
 
 export function explain(e: unknown): string {

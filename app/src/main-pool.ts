@@ -14,7 +14,7 @@ export const MANAGER_FACTORY = (import.meta.env?.VITE_MANAGER_FACTORY as string 
 /** Block the manager factory was deployed in: manager discovery scans its events from here. */
 export const MAIN_FROM_BLOCK = BigInt(import.meta.env?.VITE_MAIN_FROM_BLOCK as string | undefined ?? 0);
 
-const SHAPES: Address = '0x6fE9193276bF7aBCbEE44AB7aFd717d637D6FAf0';
+export const SHAPES: Address = '0x6fE9193276bF7aBCbEE44AB7aFd717d637D6FAf0';
 export const FWA: Address = '0x958C41181182e76F221331b2755b77D9e1426A98';
 
 /** The main pool's total listing weight and its draw price (FWA acquisitionFee). */
@@ -71,7 +71,7 @@ const claimedAbi = parseAbi(['event Claimed(address indexed holder, uint256 amou
 
 type Pub = PublicClient;
 type Params = { reserve: bigint; tvlCap: bigint; gasCeiling: bigint; essentialCeiling: bigint; workFee: bigint; minEdgeBps: number;
-  routineCap: bigint; routineRate: bigint; maxTip: bigint; packUnitsMask: bigint; backingRatioBps: number };
+  routineCap: bigint; routineRate: bigint; maxTip: bigint; packUnitsMask: bigint; backingRatioBps: number; acceptedMintFee: bigint };
 
 /** Account logs from `from`, fetched once and then only past the last fetched block less a reorg window. */
 type EventLog = { eventName?: string; blockNumber: bigint | null; args?: unknown };
@@ -224,13 +224,15 @@ export async function readManager(pub: Pub, manager: Address) {
   const r = <T,>(functionName: string, args: unknown[] = []) =>
     pub.readContract({ address: manager, abi: packManagerAbi, functionName: functionName as never, args: args as never, blockNumber }) as Promise<T>;
   const fwa = await r<Address>('fwa');
-  const [owner, listingPaused, exiting, params, budget, edge, deploymentBlock, mintFee] = await Promise.all([
+  const [owner, listingPaused, exiting, params, budget, edgeOrDesign, deploymentBlock, mintFee] = await Promise.all([
     r<Address>('owner'), r<boolean>('listingPaused'), r<boolean>('windingDown'), r<Params>('getParams'),
-    r<bigint>('budget'), r<readonly [bigint, bigint, boolean]>('edge', [PACK_UNITS]), r<bigint>('deploymentBlock'),
+    r<bigint>('budget'), r<bigint>('design'), r<bigint>('deploymentBlock'),
     pub.readContract({ address: SHAPES, abi: shapesAbi, functionName: 'mintFee', blockNumber }) as Promise<bigint>,
   ]);
+  // The headline's FWA-terms check reads the smallest size this manager builds, not a reference size.
+  const design = edgeOrDesign;
+  const edge = await r<readonly [bigint, bigint, boolean]>('edge', [BigInt(sizesOf(decodeMix(design))[0] ?? Number(PACK_UNITS))]);
   const book = await readBook(pub, manager, packManagerAbi, fwa, blockNumber);
-  const design = await r<bigint>('design');
   const pool = await readMainPool(pub, fwa, blockNumber);
   const f = (functionName: 'topListingId' | 'topListingSince') => pub.readContract({ address: fwa, abi: fwaV2Abi, functionName, blockNumber }) as Promise<bigint>;
   const [crownId, crownSince] = await Promise.all([f('topListingId'), f('topListingSince')]);
@@ -248,11 +250,21 @@ export async function readManager(pub: Pub, manager: Address) {
 
 /** `cost` is one more pack's ETH (`packCost`), undefined when unknown. */
 /** `target`: packs below the owner's counts and the ETH short of building them with the reserve, when counts are set. */
-export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'edge' | 'book' | 'balance' | 'params'>, cost: bigint | undefined,
+export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'edge' | 'book' | 'balance' | 'params' | 'mintFee' | 'baseFee'>, cost: bigint | undefined,
   target?: { missing: number; short: bigint }) {
   if (m.exiting) return { head: 'Exiting.', body: 'Listing is paused. Unlist your packs and turn them into ETH in Settings.' };
   if (m.listingPaused) return { head: 'Listing paused.', body: 'Listed packs stay listed. New packs are not built.' };
+  if (m.mintFee > m.params.acceptedMintFee) {
+    return { head: 'Building stopped.', body: `The Shapes mint fee rose to ${trim(m.mintFee)} ETH. Accept it in Settings to build new packs.` };
+  }
   if (!m.edge[2]) return { head: 'New investment paused.', body: "FWA conditions don't allow new packs right now. Withdrawals still work." };
+  const work = m.book.idle > 0 || (target?.missing ?? 0) > 0;
+  if (work && m.baseFee > m.params.gasCeiling) {
+    return { head: 'Waiting for gas.', body: `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above this manager's ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Keepers resume when it falls, or build now yourself.` };
+  }
+  if (m.book.idle > 0) {
+    return { head: 'Relisting.', body: `${m.book.idle} returned pack${m.book.idle === 1 ? '' : 's'} wait for the next keeper run, or list them now yourself.` };
+  }
   const need = cost === undefined ? 0n : cost + m.params.reserve;
   if (m.book.listed === 0 && m.book.idle === 0 && cost !== undefined && m.balance < need) {
     return { head: 'Not enough ETH to list.', body: `Add at least ${trim(need - m.balance)} ETH to build a pack.`, short: need - m.balance };

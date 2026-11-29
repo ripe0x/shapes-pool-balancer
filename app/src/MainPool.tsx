@@ -10,13 +10,14 @@ import { createLatestRefresh } from './refresh';
 import { InventoryGrid, SHADES, TxLine, eth, oneIn, pctOf, short, useTx, type InvItem } from './App';
 import { SRow } from './PoolSettings';
 import { weightOf } from '../../shared/planner';
+import { shapesAbi } from '../../shared/abi';
 import {
   HAND_SIZES, MAX_PACKS, MAX_PER_SIZE, backingOf, decodeMix, encodeMix, mixText, packCount, presetMix, scaleMix, shareOf, sizeLabel, sizesOf,
   type PackMix, type PackStyle,
 } from '../../shared/manager-design';
 import {
   MAIN_POOL_OPEN, MANAGER_CREATED, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
-  buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
+  SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
 } from './main-pool';
 
@@ -454,9 +455,11 @@ const DEFAULT_PACKS = 3;
  *  live quote omits basefee and underfunds the build. With maxTip = gasCeiling it is the ceiling on every node: the
  *  most routine keeper pay can cost. preview ignores maxTip otherwise, and its config hash is not used here. */
 type PackCost = { principal: bigint; backing: bigint; mint: bigint; total: bigint };
-function usePackCosts(sizes: number[], params: object = MANAGER_PARAMS) {
+/** `liveKey` re-reads the quote when a live input outside `params` changes (the Shapes mint fee). */
+function usePackCosts(sizes: number[], params: object = MANAGER_PARAMS, liveKey = '') {
   const pub = usePublicClient();
-  const key = `${sizes.join(',')}:${(params as { backingRatioBps: number }).backingRatioBps}`;
+  const q = params as { backingRatioBps: number; gasCeiling: bigint; acceptedMintFee: bigint };
+  const key = `${sizes.join(',')}:${q.backingRatioBps}:${q.gasCeiling}:${q.acceptedMintFee}:${liveKey}`;
   const [costs, setCosts] = useState<{ key: string; perPack: Record<number, PackCost>; error?: string }>();
   useEffect(() => {
     if (!pub || !MANAGER_FACTORY || !sizes.length) return;
@@ -740,7 +743,9 @@ function CreateManager({ me, onCreated }: { me?: Address; onCreated: () => void 
   const run = async () => {
     if (!pub || !me || !value || disabled || !MANAGER_FACTORY) return;
     const { design, mask } = encodeMix(mix);
-    const params = { ...MANAGER_PARAMS, packUnitsMask: mask };
+    // Accept the live Shapes mint fee: a stale accepted fee would leave the new manager unable to build.
+    const liveFee = await pub.readContract({ address: SHAPES, abi: shapesAbi, functionName: 'mintFee' }) as bigint;
+    const params = { ...MANAGER_PARAMS, packUnitsMask: mask, acceptedMintFee: liveFee };
     const record: ManagerCreation = { chainId: chain.id, factory: MANAGER_FACTORY, owner: me, value: String(value),
       fromBlock: String(await pub.getBlockNumber()), since: Date.now() };
     const ok = await tx.send('Create manager', [['Create manager', async () => {
@@ -869,7 +874,7 @@ const listedBySize = (m: LiveManager) => {
  *  with the reserve, quoted at the manager's own parameters. */
 function useTargetFunding(m: LiveManager) {
   const target = decodeMix(m.design);
-  const costs = usePackCosts(sizesOf(target), m.params);
+  const costs = usePackCosts(sizesOf(target), m.params, String(m.mintFee));
   const toBuild: PackMix = Object.fromEntries(sizesOf(target).map((u) => [u, Math.max(0, target[u] - (m.held[u] ?? 0))]));
   const build = costs && !costs.error ? costParts(toBuild, costs.perPack)?.total : undefined;
   const needed = build === undefined ? undefined : build + m.params.reserve;
@@ -1096,7 +1101,11 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
           </div>
           {needed !== undefined && m.balance > needed && <p className="foot">Withdrawing more than the spare leaves the manager short of its packs and keeper reserve.</p>}
           {owner && <div className="acts">
-            <button className="btn" disabled={!!tx.busy || m.balance === 0n} onClick={() => tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, m.balance] })])}>Withdraw {eth(m.balance, 5)} ETH</button>
+            {(() => {
+              // The main button takes the spare; everything set aside for packs and the keeper reserve needs Other amount.
+              const spare = needed !== undefined && m.balance > needed ? m.balance - needed : needed === undefined || m.exiting ? m.balance : 0n;
+              return <button className="btn" disabled={!!tx.busy || spare === 0n} onClick={() => tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, spare] })])}>Withdraw {eth(spare, 5)} ETH</button>;
+            })()}
             <button className="link" disabled={m.balance === 0n} onClick={() => start('claim')}>Other amount</button>
           </div>}
           {owner && mode === 'claim' && (
@@ -1131,7 +1140,7 @@ function EditPacks({ m, manager, tx, onDone }: { m: LiveManager; manager: Addres
   const start = sizesOf(saved).length ? saved : presetMix('small', 1);
   const [draft, setDraft] = useState<{ style?: PackStyle; mix: PackMix }>({ mix: start });
   const sizes = sizesOf(draft.mix);
-  const costs = usePackCosts(sizes, m.params);
+  const costs = usePackCosts(sizes, m.params, String(m.mintFee));
   const listedWeight = m.book.active.reduce((t, p) => t + weightOf(p.backing), 0n);
   const view = mixView(draft.mix, m.pool, m.params.backingRatioBps, listedWeight);
   const toBuild: PackMix = Object.fromEntries(sizes.map((u) => [u, Math.max(0, draft.mix[u] - (m.held[u] ?? 0))]));
@@ -1213,9 +1222,12 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           <SRow label="New listings" desc="Pausing stops new listings. Listed packs stay listed." value={m.listingPaused ? 'Paused' : 'On'}>
             <button className="btn sec" disabled={busy || !owner || m.exiting} onClick={() => control(m.listingPaused ? 'Resume listings' : 'Pause new listings', 'setListingPaused', [!m.listingPaused])}>{m.listingPaused ? 'Resume' : 'Pause'}</button>
           </SRow>
-          <SRow label="Exit mode" desc={confirmExit ? 'Pauses listing so you can unlist every pack and turn it into ETH. Confirm to send.' : 'Pauses listing so you can unlist every pack and turn it into ETH. You pay the gas. You can leave exit mode later.'} value={m.exiting ? 'On' : 'Off'}>
+          <SRow label="Exit mode" desc={confirmExit ? 'Pauses listing so you can unlist every pack and turn it into ETH. Confirm to send.' : 'Pauses listing so you can unlist every pack and turn it into ETH. You pay the gas. Leaving exit mode resumes listing.'} value={m.exiting ? 'On' : 'Off'}>
             {m.exiting
-              ? <button className="btn sec" disabled={busy || !owner} onClick={() => control('Leave exit mode', 'setExiting', [false])}>Leave exit mode</button>
+              ? <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Leave exit mode', [
+                  ['Leave exit mode', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setExiting', args: [false] })],
+                  ['Resume listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [false] })],
+                ])}>Leave exit and resume</button>
               : confirmExit
                 ? <><button className="link quiet" onClick={() => setConfirmExit(false)}>Cancel</button><button className="btn sec" disabled={busy} onClick={() => { setConfirmExit(false); control('Start exit', 'setExiting', [true]); }}>Confirm exit</button></>
                 : <button className="btn sec" disabled={busy || !owner} onClick={() => setConfirmExit(true)}>Start exit</button>}
@@ -1252,7 +1264,10 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily." value={budget(m.params.routineCap, m.params.routineRate, m.budget)} />
           <SRow label="Gas ceiling" desc="Keepers are paid at most this gas price. Above it, routine work waits." value={`${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei`} />
           <SRow label="Minimum edge" desc="New packs are listed only while FWA's terms give at least this margin on a pick." value={`${(m.params.minEdgeBps / 100).toFixed(2)}%`} />
-          <SRow label="Shapes mint fee now" value={`${eth(m.mintFee, 6)} ETH a Shape`} />
+          <SRow label="Shapes mint fee" desc={m.mintFee > m.params.acceptedMintFee ? `Shapes raised its fee above the ${eth(m.params.acceptedMintFee, 6)} ETH this manager accepted. New packs are not built until you accept it.` : `This manager accepts up to ${eth(m.params.acceptedMintFee, 6)} ETH a Shape.`} value={`${eth(m.mintFee, 6)} ETH a Shape`}>
+            {owner && m.mintFee > m.params.acceptedMintFee && <button className="btn sec" disabled={busy} onClick={() => tx.send('Accept mint fee', [async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'acceptMintFee',
+              args: [m.mintFee, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)])}>{tx.busy?.startsWith('Accept mint fee') ? 'Sending…' : `Accept ${eth(m.mintFee, 6)} ETH`}</button>}
+          </SRow>
         </>)}
       </section>
     </main>
