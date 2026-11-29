@@ -65,6 +65,7 @@ const POSITION_UPDATED = parseAbiItem('event PositionUpdated(uint256 indexed lis
 const PICKED = parseAbiItem('event Picked(uint256 indexed listingId, bool kept)');
 const CHECKPOINT = parseAbiItem('event Checkpoint(uint256 indexed epoch, uint256 nav, uint256 supply, uint256 filledShares, uint256 paid, uint256 distributed)');
 const WITHDRAWN = parseAbiItem('event Withdrawn(address indexed to, uint256 amount)');
+const EARNINGS_ACCRUED = parseAbiItem('event EarningsAccrued(address indexed depositor, uint256 indexed listingId, uint256 amount)');
 export const MANAGER_CREATED = parseAbiItem('event ManagerCreated(address indexed manager, address indexed owner, uint256 indexed index, uint256 funding)');
 const OWNERSHIP_TRANSFERRED = parseAbiItem('event OwnershipTransferred(address indexed oldOwner, address indexed newOwner)');
 const claimedAbi = parseAbi(['event Claimed(address indexed holder, uint256 amount)']);
@@ -76,12 +77,12 @@ type Params = { reserve: bigint; tvlCap: bigint; gasCeiling: bigint; essentialCe
 /** Account logs from `from`, fetched once and then only past the last fetched block less a reorg window. */
 type EventLog = { eventName?: string; blockNumber: bigint | null; args?: unknown };
 const logCache = new Map<string, { through: bigint; logs: EventLog[] }>();
-async function accountLogs(pub: Pub, address: Address, events: readonly unknown[], from: bigint, to: bigint): Promise<EventLog[]> {
-  const key = `${pub.chain?.id}:${address.toLowerCase()}`;
+async function accountLogs(pub: Pub, address: Address, events: readonly unknown[], from: bigint, to: bigint, args?: Record<string, unknown>): Promise<EventLog[]> {
+  const key = `${pub.chain?.id}:${address.toLowerCase()}:${JSON.stringify(args ?? {})}`;
   const cached = logCache.get(key);
   if (cached && cached.through >= to) return cached.logs.filter((l) => l.blockNumber! <= to);
   const range = incrementalRange(cached?.through, from, 64n);
-  const fresh = await pub.getLogs({ address, events: events as never, fromBlock: range.from, toBlock: to }) as unknown as EventLog[];
+  const fresh = await pub.getLogs({ address, events: events as never, args: args as never, fromBlock: range.from, toBlock: to }) as unknown as EventLog[];
   const logs = [...(cached?.logs.filter((l) => l.blockNumber! <= range.keepThrough) ?? []), ...fresh];
   logCache.set(key, { through: to, logs });
   return logs;
@@ -107,10 +108,10 @@ async function readBook(pub: Pub, address: Address, abi: typeof packVaultAbi | t
   const pendingFees = fees.reduce((a, b) => a + b, 0n);
   const sum = (state: number, f: (p: (typeof positions)[number]) => bigint) => positions.filter((p) => p.state === state).reduce((a, p) => a + f(p), 0n);
   return {
-    ids, positions: ids.map((id, i) => ({ id, ...positions[i] })), active: positions.filter((p) => p.state === ACTIVE), listed: Number(activeCount), bought: positions.filter((p) => p.state === ALLOCATED || p.state === OWED).length, idle: Number(idlePacks),
+    ids, positions: ids.map((id, i) => ({ id, ...positions[i], fee: fees[i] })), active: positions.filter((p) => p.state === ACTIVE), listed: Number(activeCount), bought: positions.filter((p) => p.state === ALLOCATED || p.state === OWED).length, idle: Number(idlePacks),
     inListed: sum(ACTIVE, (p) => p.value + p.backing), inBought: sum(ALLOCATED, (p) => p.value) + sum(OWED, (p) => p.value),
     // NAV = free ETH + tracked Shapes backing + active FWA backing + pending active fees + live FWA fee credit.
-    freeEth, tracked, backing, fees: pendingFees + credit, allocated, nav: freeEth + tracked + backing + pendingFees + credit,
+    freeEth, tracked, backing, pendingFees, credit, fees: pendingFees + credit, allocated, nav: freeEth + tracked + backing + pendingFees + credit,
   };
 }
 
@@ -242,10 +243,24 @@ export async function readManager(pub: Pub, manager: Address) {
   const updates = named(logs, 'PositionUpdated').map((l) => argsOf<{ listingId: bigint; state: number }>(l));
   const keeps = named(logs, 'Picked').map((l) => argsOf<{ listingId: bigint; kept: boolean }>(l)).filter((a) => a.kept).map((a) => a.listingId);
   const total = (name: string) => named(logs, name).reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
+  // FWA credits a listing's fees (EarningsAccrued) whenever they are claimed or the listing settles, so
+  // credited plus still-pending on active listings is every draw fee earned, each counted once.
+  const accrued = (await accountLogs(pub, fwa, [EARNINGS_ACCRUED], deploymentBlock, blockNumber, { depositor: manager }))
+    .reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
   return {
     manager, owner, blockNumber, baseFee: block.baseFeePerGas ?? 0n, chainTime: Number(block.timestamp), deploymentBlock, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held, exit,
     ...outcomes(updates, keeps), keeperPay: total('KeeperPaid'), tokensBurned: total('TokensBurned'), withdrawn: total('Withdrawn'),
+    feesEarned: accrued + book.pendingFees,
   };
+}
+
+/** `harvest` batches: active listings with fees, ascending, at most 16 each (VaultLib.MAX_BATCH). The first also
+ *  withdraws FWA fee credit; with only credit, one empty batch does that. */
+export function collectCalls(book: { positions: { id: bigint; state: number; fee: bigint }[] }): bigint[][] {
+  const ids = book.positions.filter((p) => p.state === ACTIVE && p.fee > 0n).map((p) => p.id).sort((a, b) => (a < b ? -1 : 1));
+  const out: bigint[][] = [];
+  for (let i = 0; i < ids.length; i += 16) out.push(ids.slice(i, i + 16));
+  return out.length ? out : [[]];
 }
 
 /** `cost` is one more pack's ETH (`packCost`), undefined when unknown. */
