@@ -1186,6 +1186,12 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
   const busy = !!tx.busy;
   const control = (name: string, fn: string, args: unknown[]) => tx.send(name, [() => tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args } as never)]);
   const pub = usePublicClient();
+  // Backing as a multiple of pack value. Below 1.06x a keep loses money; above 1.09x FWA's token bid beats keeping (A9.10).
+  const [ratio, setRatio] = useState((m.params.backingRatioBps / 10_000).toFixed(2));
+  const ratioBps = Math.round(Number(ratio) * 10_000);
+  const ratioOk = ratio.trim() !== '' && ratioBps >= 10_600 && ratioBps <= 10_900;
+  const saveRatio = () => tx.send('Change backing', [async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setParams',
+    args: [{ ...m.params, backingRatioBps: ratioBps }, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)]);
   // Exit work is unpaid (minPay 0) and no keeper does it: the owner sends it and pays the gas.
   const exitWork = (name: string, fn: 'unlist' | 'liquidate', first: unknown) => tx.send(name, [async () => {
     const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
@@ -1234,7 +1240,13 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           </SRow>
         </>)}
         {group('numbers', 'Numbers', 'The settings the manager was created with.', <>
-          <SRow label="Backing" value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`} />
+          <SRow label="Backing" desc="Keepers list each pack at this multiple of its value. New listings use it; listed packs keep theirs." value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`}
+            meta="Between 1.06× and 1.09×.">
+            {owner && <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <div className="field" style={{ width: 120 }}><input aria-label="Backing, multiple of pack value" type="number" min="1.06" max="1.09" step="0.01" value={ratio} onChange={(e) => setRatio(e.target.value)} /><span className="u">×</span></div>
+              <button className="btn sec" disabled={busy || !ratioOk || ratioBps === m.params.backingRatioBps} onClick={saveRatio}>{tx.busy?.startsWith('Change backing') ? 'Sending…' : 'Apply'}</button>
+            </div>}
+          </SRow>
           <SRow label="Operating reserve" value={`${eth(m.params.reserve, 5)} ETH`} />
           <SRow label="Pack sizes allowed" value={`${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
           <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily." value={budget(m.params.routineCap, m.params.routineRate, m.budget)} />
