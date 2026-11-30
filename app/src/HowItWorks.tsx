@@ -242,7 +242,7 @@ export function HowItWorksMain() {
           <li><b>Keep</b><span>The buyer takes the pack. Its backing comes back to the manager, less FWA's fee, and a new pack is built in its place.</span></li>
           <li><b>Bid</b><span>The buyer takes FWA's ETH bid instead, paid from the backing. The pack comes back to the manager and is listed again with new backing.</span></li>
         </ol>
-        <p className="note">If nobody chooses in time, FWA settles it as a keep.</p>
+        <p className="note">The buyer has 1 hour to choose alone. After that the manager settles it on the next keeper pass, taking the backing and sending the pack to the buyer (or taking the pack back if it is worth more). Until it is settled the buyer can still choose.</p>
       </section>
 
       <section className="hiw-sec">
@@ -297,5 +297,9 @@ const MAIN_FAQ: [string, string][] = [
   ['Can I lose money?', 'Yes. Mint fees, FWA fees, keeper pay and bids are costs, and a manager with few packs can be picked several times before it has earned much. Packs redeem for exactly their Shapes, so the ETH inside them is not at risk from price changes.'],
   ['How do I get my ETH back?', 'Withdraw takes idle ETH at any time. Collect moves draw fees into the manager first. For the ETH in listed packs, use exit mode in Settings to unlist them and turn them into ETH, or send the packs to your wallet.'],
   ['What if gas is high?', 'Keepers wait until gas falls below the ceiling, and the page says so. Packs already listed keep earning. You can build and list yourself at any time and pay your own gas.'],
+  ['Is the contract audited?', 'No professional audit. The contracts have been through adversarial security reviews and tests against a fork of Ethereum mainnet. Only deposit what you are comfortable with.'],
+  ['What if the buyer never chooses?', 'After FWA\'s 1-hour settlement window, the manager settles it on the next keeper pass: it takes back the backing and the buyer gets the pack. If the pack is worth more than the backing, the manager takes the pack back instead and the buyer gets the ETH bid. Anyone can also settle it on FWA after the hour. The buyer can still choose until it is settled.'],
+  ['Who runs the keepers?', 'Anyone. Keeper calls are open, and each paid call pays whoever made it. The creator of this site runs a fallback keeper that checks every manager about once a minute, so nothing gets stuck. The keeper code is public.'],
+  ['Does keeper pay go to the site creator?', `Keeper pay goes to whoever made the call: the gas it used plus ${eth(MANAGER_PARAMS.workFee, 5)} ETH, within a ${eth(MANAGER_PARAMS.routineCap, 2)} ETH budget that refills ${eth(MANAGER_PARAMS.routineRate, 2)} ETH a day. So far the fallback keeper has made these calls. There is no manager or factory fee.`],
   ['What happens to FWA token rewards?', 'The manager claims and burns them. They are never valued, sold or paid out.'],
 ];
