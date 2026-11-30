@@ -21,7 +21,7 @@ import {
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
   collectCalls,
-  packsNftAbi,
+  packsNftAbi, designAfterSend,
 } from './main-pool';
 
 export type MainTab = 'overview' | 'vault' | 'manager';
@@ -1216,10 +1216,16 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
     const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
     return tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args: [first, 0n, expected] } as never);
   }]);
-  // Sending every listed pack is an exit: pause new listings first, or the manager builds replacements from its ETH.
-  const sendsAll = m.exit.ids.length === m.book.listed;
-  const sendNote = sendsAll && !m.listingPaused ? 'New listings are paused first, so no replacements are built. Resume them to rebuild.'
-    : m.listingPaused ? 'New listings are paused, so no replacements are built.' : 'Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.';
+  // Unlisting returns each pack's backing to the manager, which would build replacements from it. Sending some lowers
+  // the pack counts by what leaves; sending all (or leaving no count) pauses new listings instead.
+  const [sendCount, setSendCount] = useState(m.exit.ids.length);
+  const n = Math.min(Math.max(1, sendCount), m.exit.ids.length);
+  const sendIds = m.exit.ids.slice(0, n);
+  const lowered = n < m.book.listed ? designAfterSend(m.design, m.book.positions, sendIds) : undefined;
+  const pauseFirst = !m.listingPaused && lowered === undefined;
+  const sendNote = m.listingPaused ? 'New listings are paused, so no replacements are built.'
+    : pauseFirst ? 'Sending every pack pauses new listings first, so no replacements are built. Resume them to rebuild.'
+      : 'Your pack counts go down by the packs sent, so the rest stay listed and nothing is rebuilt.';
   const importPacks = (ids: bigint[]) => tx.send('Import packs', [
     ...(m.inWalletApproved ? [] : [['Approve packs', () => tx.write({ address: m.packs, abi: packsNftAbi, functionName: 'setApprovalForAll', args: [manager, true] })] as TransactionStep]),
     ['Import packs', async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'importPacks',
@@ -1263,11 +1269,15 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
             </SRow>
           </>}
           {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. ${sendNote}` : `Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. ${sendNote}`} value={String(m.book.listed)}>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+            {m.exit.ids.length > 1 && <div className="field" style={{ width: 130 }}><input aria-label="Packs to send" type="number" min={1} max={m.exit.ids.length} step={1} value={n} onChange={(e) => setSendCount(Number(e.target.value))} /><span className="u">of {m.exit.ids.length}</span></div>}
             <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Send packs to your wallet', [
-              ...(sendsAll && !m.listingPaused ? [['Pause new listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [true] })] as TransactionStep] : []),
-              ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [m.exit.ids] })],
-              ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(m.exit.ids.length)] })],
-            ])}>{tx.busy?.startsWith('Pause new listings') || tx.busy?.startsWith('Unlist packs') || tx.busy?.startsWith('Send packs') ? `${tx.busy}…` : `Send ${m.exit.ids.length} pack${m.exit.ids.length === 1 ? '' : 's'}`}</button>
+              ...(pauseFirst ? [['Pause new listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [true] })] as TransactionStep] : []),
+              ...(lowered !== undefined ? [['Lower pack counts', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setDesign', args: [lowered] })] as TransactionStep] : []),
+              ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [sendIds] })],
+              ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(n)] })],
+            ])}>{['Pause new listings', 'Lower pack counts', 'Unlist packs', 'Send packs'].some((b) => tx.busy?.startsWith(b)) ? `${tx.busy}…` : `Send ${n} pack${n === 1 ? '' : 's'}`}</button>
+            </div>
           </SRow>}
           <SRow label="Idle packs" desc="Takes unlisted packs to your wallet." value={String(m.book.idle)}>
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
