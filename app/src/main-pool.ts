@@ -3,7 +3,7 @@ import { simulateCalls } from 'viem/actions';
 import { fwaV2Abi, packManagerAbi, packManagerFactoryAbi, packVaultAbi } from '../../shared/main-pool-abi';
 import { shapesAbi } from '../../shared/abi';
 import { incrementalRange } from './ledger';
-import { decodeMix, sizesOf } from '../../shared/manager-design';
+import { decodeMix, encodeMix, sizesOf } from '../../shared/manager-design';
 
 /** FWA main pool products (ripe0x/shapes-fwa-pool). Each is hidden while its address is unset. */
 /** Launch switch: while false the main pool pages show their content but take no deposits or creations, and the app
@@ -44,6 +44,18 @@ export function exitUnlistable(positions: readonly { id: bigint; state: number }
     ids: active.filter((p) => !(held && p.id === crown.id)).slice(0, EXIT_BATCH).map((p) => p.id),
     crownedUntil: crowned ? crown.since + CROWN_EXIT_WINDOW : 0n,
   };
+}
+
+/** The design after sending `ids` out: each sent pack lowers its size's count by one, never below zero. Undefined when
+ *  no count would remain, since design 0 means "no count" and would build without a limit; the caller pauses instead. */
+export function designAfterSend(design: bigint, positions: readonly { id: bigint; value: bigint }[], ids: readonly bigint[]) {
+  const mix = decodeMix(design);
+  for (const id of ids) {
+    const u = Number((positions.find((p) => p.id === id)?.value ?? 0n) / 10n ** 16n);
+    if (mix[u]) mix[u] -= 1;
+  }
+  const left = Object.fromEntries(Object.entries(mix).filter(([, n]) => n > 0));
+  return Object.keys(left).length ? encodeMix(left).design : undefined;
 }
 
 /** deploy/manager.json in shapes-fwa-pool: the default PackManagerFactory.create parameters. The designer sets

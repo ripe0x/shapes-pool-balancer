@@ -440,7 +440,7 @@ export function useTx(onDone: () => void) {
 /** A step of a `send`, as the progress panel shows it. `declined`: the wallet refused it (nothing was submitted). */
 type StepState = { label: string; state: 'next' | 'wallet' | 'submitted' | 'done' | 'skipped' | 'failed'; hash?: Hash; declined?: boolean; error?: string };
 
-const txUrl = (hash: Hash) => (chain.id === 1 ? `https://etherscan.io/tx/${hash}` : undefined);
+export const txUrl = (hash: Hash) => (chain.id === 1 ? `https://etherscan.io/tx/${hash}` : undefined);
 /** The current or last transaction: what it is waiting for or how it ended, with a link to it. Stays in view. */
 export function TxLine({ tx }: { tx: Tx }) {
   if (!tx.busy && !tx.msg) return null;

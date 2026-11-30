@@ -1,6 +1,6 @@
 import { parseEther } from 'viem';
 import { describe, expect, it } from 'vitest';
-import { POSITION_VALUE, buildCalls, collectCalls, creationState, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
+import { POSITION_VALUE, buildCalls, collectCalls, creationState, designAfterSend, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
 
 const eth = parseEther;
 
@@ -134,5 +134,17 @@ describe('collectCalls', () => {
     expect(calls[0][0]).toBe(83n);
     expect(calls.flat().every((id, i, a) => i === 0 || id > a[i - 1])).toBe(true);
     expect(collectCalls({ positions: [p(7, 2, 5n)] })).toEqual([[]]);
+  });
+});
+
+describe('designAfterSend', () => {
+  const pos = [3n, 3n, 5n, 3n].map((u, i) => ({ id: BigInt(i + 1), value: u * 10n ** 16n }));
+  const design = (m: Record<number, number>) => Object.entries(m).reduce((d, [u, n]) => d | (BigInt(n) << BigInt(8 * Number(u))), 0n);
+  it('lowers each sent pack size by one', () => {
+    expect(designAfterSend(design({ 3: 3, 5: 1 }), pos, [1n, 3n])).toBe(design({ 3: 2 }));
+    expect(designAfterSend(design({ 3: 8 }), pos, [1n, 2n, 4n])).toBe(design({ 3: 5 }));
+  });
+  it('never returns design 0, which would build without a count', () => {
+    expect(designAfterSend(design({ 3: 2 }), pos, [1n, 2n, 4n])).toBeUndefined();
   });
 });

@@ -2,13 +2,13 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import type { TransactionStep } from './tx';
 import { useAccount, usePublicClient } from 'wagmi';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
-import { formatEther, parseEther, type Address } from 'viem';
+import { formatEther, parseEther, type Address, type Hash } from 'viem';
 import { packManagerAbi, packManagerFactoryAbi, packVaultAbi } from '../../shared/main-pool-abi';
 import { chain } from './chain';
 import { explain } from './errors';
 import { creationNotSubmitted } from './creation';
 import { createLatestRefresh } from './refresh';
-import { InventoryGrid, SHADES, TxLine, eth, oneIn, pctOf, short, useTx, type InvItem } from './App';
+import { InventoryGrid, SHADES, TxLine, eth, oneIn, pctOf, short, txUrl, useTx, type InvItem } from './App';
 import { SRow } from './PoolSettings';
 import { weightOf } from '../../shared/planner';
 import { shapesAbi } from '../../shared/abi';
@@ -21,7 +21,7 @@ import {
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
   collectCalls,
-  packsNftAbi,
+  packsNftAbi, designAfterSend,
 } from './main-pool';
 
 export type MainTab = 'overview' | 'vault' | 'manager';
@@ -1196,6 +1196,47 @@ function EditPacks({ m, manager, tx, onDone }: { m: LiveManager; manager: Addres
   );
 }
 
+type TxStep = NonNullable<ManagerTx['steps']>[number];
+
+/** Where a multi-step owner action stands: one wallet transaction per step, in order. */
+function StepsPanel({ tx, title, done, onClose }: { tx: ManagerTx; title: string; done: string; onClose: () => void }) {
+  const xs = tx.steps!;
+  const n = xs.length;
+  const failedAt = xs.findIndex((x) => x.state === 'failed');
+  const failed = failedAt >= 0 ? xs[failedAt] : undefined;
+  const allDone = xs.every((x) => x.state === 'done' || x.state === 'skipped');
+  const at = failed ? failedAt : allDone ? n - 1 : Math.max(0, xs.findIndex((x) => x.state !== 'done' && x.state !== 'skipped'));
+  const finished = xs.filter((x) => x.state === 'done' || x.state === 'skipped').length;
+  const fill = (finished + (!failed && !allDone && (xs[at].state === 'wallet' || xs[at].state === 'submitted') ? 0.5 : 0)) / n;
+  const link = (h?: Hash) => h && (txUrl(h) ? <a href={txUrl(h)} target="_blank" rel="noreferrer">{short(h)} ↗</a> : <span className="mono">{short(h)}</span>);
+  const sub = (x: TxStep) => {
+    switch (x.state) {
+      case 'done': return <>Confirmed{x.hash && <> · {link(x.hash)}</>}</>;
+      case 'skipped': return 'Not needed';
+      case 'wallet': return 'Confirm in your wallet';
+      case 'submitted': return <>Waiting for block · {link(x.hash)}</>;
+      case 'failed': return x.declined ? 'Declined in your wallet' : <>{x.error ?? 'Failed'}{x.hash && <> · {link(x.hash)}</>}</>;
+      default: return failed ? 'Not sent' : 'Next';
+    }
+  };
+  const desc = allDone ? done
+    : failed ? `Stopped. Steps marked confirmed went through; the rest were not sent.`
+      : `${n} transactions, one after another. Confirm each in your wallet.`;
+  return <div className="progress" role="status" aria-live="polite" style={{ margin: '12px 0 20px' }}>
+    <div className="ph"><h3 className="side-h">{title}</h3>
+      <span className={`cnt${failed ? ' error' : ''}`}>{failed ? `Stopped at step ${at + 1}` : allDone ? 'Done' : `Step ${at + 1} of ${n}`}</span></div>
+    <p className="pd">{desc}</p>
+    <div className={`pbar${failed ? ' bad' : allDone ? '' : ' active'}`}><i style={{ width: `${Math.round((allDone ? 1 : fill) * 100)}%` }} /></div>
+    <ol className="psteps">
+      {xs.map((x, k) => <li key={k} className={`ps ${x.state}`}>
+        <span className="mk">{x.state === 'done' || x.state === 'skipped' ? '✓' : x.state === 'failed' ? '✕' : x.state === 'wallet' || x.state === 'submitted' ? '●' : k + 1}</span>
+        <div><span className="lb">{x.label}</span><span className="sb">{sub(x)}</span></div>
+      </li>)}
+    </ol>
+    {!tx.busy && <div className="pacts"><button className="btn sec" onClick={onClose}>Close</button></div>}
+  </div>;
+}
+
 const SETTING_GROUPS: [string, string][] = [['general', 'General'], ['numbers', 'Numbers']];
 
 /** The Settings tab, as the community pool settings: an index and grouped rows. */
@@ -1203,6 +1244,11 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
   const [at, setAt] = useState('general');
   const [confirmExit, setConfirmExit] = useState(false);
   const busy = !!tx.busy;
+  // The multi-step action whose progress panel shows under its row, until the next action or Close.
+  const [running, setRunning] = useState<string>();
+  const run = (name: string, steps: TransactionStep[]) => { setRunning(name); return tx.send(name, steps); };
+  const panel = (name: string, done: string) => running === name && tx.steps
+    && <StepsPanel tx={tx} title={name} done={done} onClose={() => { setRunning(undefined); tx.reset(); }} />;
   const control = (name: string, fn: string, args: unknown[]) => tx.send(name, [() => tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args } as never)]);
   const pub = usePublicClient();
   // Backing as a multiple of pack value. Below 1.06x a keep loses money; above 1.09x FWA's token bid beats keeping (A9.10).
@@ -1216,17 +1262,26 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
     const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
     return tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args: [first, 0n, expected] } as never);
   }]);
-  // Sending every listed pack is an exit: pause new listings first, or the manager builds replacements from its ETH.
-  const sendsAll = m.exit.ids.length === m.book.listed;
-  const sendNote = sendsAll && !m.listingPaused ? 'New listings are paused first, so no replacements are built. Resume them to rebuild.'
-    : m.listingPaused ? 'New listings are paused, so no replacements are built.' : 'Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.';
-  const importPacks = (ids: bigint[]) => tx.send('Import packs', [
+  // Unlisting returns each pack's backing to the manager, which would build replacements from it. Sending some lowers
+  // the pack counts by what leaves; sending all (or leaving no count) pauses new listings instead.
+  const [sendCount, setSendCount] = useState(m.exit.ids.length);
+  const n = Math.min(Math.max(1, sendCount), m.exit.ids.length);
+  const sendIds = m.exit.ids.slice(0, n);
+  const lowered = n < m.book.listed ? designAfterSend(m.design, m.book.positions, sendIds) : undefined;
+  const pauseFirst = !m.listingPaused && lowered === undefined;
+  const sendNote = m.listingPaused ? 'New listings are paused, so no replacements are built.'
+    : pauseFirst ? 'Sending every pack pauses new listings first, so no replacements are built. Resume them to rebuild.'
+      : 'Your pack counts go down by the packs sent, so the rest stay listed and nothing is rebuilt.';
+  const importPacks = (ids: bigint[]) => run('Import packs', [
     ...(m.inWalletApproved ? [] : [['Approve packs', () => tx.write({ address: m.packs, abi: packsNftAbi, functionName: 'setApprovalForAll', args: [manager, true] })] as TransactionStep]),
     ['Import packs', async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'importPacks',
       args: [ids, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)],
     ...(m.inWalletApproved ? [] : [['Remove approval', () => tx.write({ address: m.packs, abi: packsNftAbi, functionName: 'setApprovalForAll', args: [manager, false] })] as TransactionStep]),
   ]);
   const importIds = m.inWallet.slice(0, 16);
+  const sendPlan = [pauseFirst && 'pause new listings', lowered !== undefined && 'lower pack counts', 'unlist', 'send to your wallet'].filter(Boolean) as string[];
+  const importPlan = [!m.inWalletApproved && 'approve', 'import', !m.inWalletApproved && 'remove approval'].filter(Boolean) as string[];
+  const plan = (xs: string[]) => `${xs.length} transaction${xs.length === 1 ? '' : 's'}: ${xs.join(', ')}.`;
   const crownTime = m.exit.crownedUntil ? new Date(Number(m.exit.crownedUntil) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
   const go = (id: string) => { setAt(id); document.getElementById(`set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   const budget = (cap: bigint, rate: bigint, now: bigint) => `${eth(now, 4)} of ${eth(cap, 3)} ETH · ${eth(rate, 3)} ETH a day`;
@@ -1245,14 +1300,15 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           </SRow>
           <SRow label="Exit mode" desc={confirmExit ? 'Pauses listing so you can unlist every pack and turn it into ETH. Confirm to send.' : 'Pauses listing so you can unlist every pack and turn it into ETH. You pay the gas. Leaving exit mode resumes listing.'} value={m.exiting ? 'On' : 'Off'}>
             {m.exiting
-              ? <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Leave exit mode', [
+              ? <button className="btn sec" disabled={busy || !owner} onClick={() => run('Leave exit mode', [
                   ['Leave exit mode', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setExiting', args: [false] })],
                   ['Resume listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [false] })],
-                ])}>Leave exit and resume</button>
+                ])}>{running === 'Leave exit mode' && busy ? `${tx.busy}…` : 'Leave exit and resume'}</button>
               : confirmExit
                 ? <><button className="link quiet" onClick={() => setConfirmExit(false)}>Cancel</button><button className="btn sec" disabled={busy} onClick={() => { setConfirmExit(false); control('Start exit', 'setExiting', [true]); }}>Confirm exit</button></>
                 : <button className="btn sec" disabled={busy || !owner} onClick={() => setConfirmExit(true)}>Start exit</button>}
           </SRow>
+          {panel('Leave exit mode', 'Exit mode is off and listings are on again.')}
           {m.exiting && <>
             <SRow label="Listed packs" desc={m.exit.crownedUntil ? `Your top-ranked pack can leave FWA without its 1% fee from ${crownTime}.` : `Takes up to 16 packs off FWA per transaction.`} value={String(m.book.listed)}>
               <button className="btn sec" disabled={busy || !owner || m.exit.ids.length === 0} onClick={() => exitWork('Unlist packs', 'unlist', m.exit.ids)}>Unlist {m.exit.ids.length || ''} pack{m.exit.ids.length === 1 ? '' : 's'}</button>
@@ -1262,19 +1318,25 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => exitWork('Turn packs into ETH', 'liquidate', 16n)}>Turn into ETH</button>
             </SRow>
           </>}
-          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. ${sendNote}` : `Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. ${sendNote}`} value={String(m.book.listed)}>
-            <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Send packs to your wallet', [
-              ...(sendsAll && !m.listingPaused ? [['Pause new listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [true] })] as TransactionStep] : []),
-              ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [m.exit.ids] })],
-              ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(m.exit.ids.length)] })],
-            ])}>{tx.busy?.startsWith('Pause new listings') || tx.busy?.startsWith('Unlist packs') || tx.busy?.startsWith('Send packs') ? `${tx.busy}…` : `Send ${m.exit.ids.length} pack${m.exit.ids.length === 1 ? '' : 's'}`}</button>
+          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. ${sendNote}` : `Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. ${sendNote}`} value={String(m.book.listed)} meta={plan(sendPlan)}>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+            {m.exit.ids.length > 1 && <div className="field" style={{ width: 130 }}><input aria-label="Packs to send" type="number" min={1} max={m.exit.ids.length} step={1} value={n} onChange={(e) => setSendCount(Number(e.target.value))} /><span className="u">of {m.exit.ids.length}</span></div>}
+            <button className="btn sec" disabled={busy || !owner} onClick={() => run('Send packs to your wallet', [
+              ...(pauseFirst ? [['Pause new listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [true] })] as TransactionStep] : []),
+              ...(lowered !== undefined ? [['Lower pack counts', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setDesign', args: [lowered] })] as TransactionStep] : []),
+              ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [sendIds] })],
+              ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(n)] })],
+            ])}>{running === 'Send packs to your wallet' && busy ? 'Sending…' : `Send ${n} pack${n === 1 ? '' : 's'}`}</button>
+            </div>
           </SRow>}
+          {panel('Send packs to your wallet', 'The packs are in your wallet.')}
           <SRow label="Idle packs" desc="Takes unlisted packs to your wallet." value={String(m.book.idle)}>
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
           </SRow>
-          {m.inWallet.length > 0 && <SRow label="Packs in your wallet" desc={`Moves packs from your wallet back into the manager, up to 16 per transaction. ${m.listingPaused || m.exiting ? 'They are listed once new listings resume.' : 'Keepers list them again.'}`} value={String(m.inWallet.length)}>
-            <button className="btn sec" disabled={busy || !owner} onClick={() => importPacks(importIds)}>{tx.busy?.startsWith('Approve packs') || tx.busy?.startsWith('Import packs') || tx.busy?.startsWith('Remove approval') ? `${tx.busy}…` : `Import ${importIds.length} pack${importIds.length === 1 ? '' : 's'}`}</button>
+          {m.inWallet.length > 0 && <SRow label="Packs in your wallet" desc={`Moves packs from your wallet back into the manager, up to 16 per transaction. ${m.listingPaused || m.exiting ? 'They are listed once new listings resume.' : 'Keepers list them again.'}`} value={String(m.inWallet.length)} meta={plan(importPlan)}>
+            <button className="btn sec" disabled={busy || !owner} onClick={() => importPacks(importIds)}>{running === 'Import packs' && busy ? 'Importing…' : `Import ${importIds.length} pack${importIds.length === 1 ? '' : 's'}`}</button>
           </SRow>}
+          {panel('Import packs', 'The packs are back in the manager.')}
         </>)}
         {group('numbers', 'Numbers', 'The settings the manager was created with.', <>
           <SRow label="Backing" desc="Keepers list each pack at this multiple of its value. New listings use it; listed packs keep theirs." value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`}
