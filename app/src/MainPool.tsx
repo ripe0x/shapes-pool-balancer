@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import type { TransactionStep } from './tx';
 import { useAccount, usePublicClient } from 'wagmi';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { formatEther, parseEther, type Address } from 'viem';
@@ -20,6 +21,7 @@ import {
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
   collectCalls,
+  packsNftAbi,
 } from './main-pool';
 
 export type MainTab = 'overview' | 'vault' | 'manager';
@@ -1214,6 +1216,17 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
     const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
     return tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args: [first, 0n, expected] } as never);
   }]);
+  // Sending every listed pack is an exit: pause new listings first, or the manager builds replacements from its ETH.
+  const sendsAll = m.exit.ids.length === m.book.listed;
+  const sendNote = sendsAll && !m.listingPaused ? 'New listings are paused first, so no replacements are built. Resume them to rebuild.'
+    : m.listingPaused ? 'New listings are paused, so no replacements are built.' : 'Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.';
+  const importPacks = (ids: bigint[]) => tx.send('Import packs', [
+    ...(m.inWalletApproved ? [] : [['Approve packs', () => tx.write({ address: m.packs, abi: packsNftAbi, functionName: 'setApprovalForAll', args: [manager, true] })] as TransactionStep]),
+    ['Import packs', async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'importPacks',
+      args: [ids, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)],
+    ...(m.inWalletApproved ? [] : [['Remove approval', () => tx.write({ address: m.packs, abi: packsNftAbi, functionName: 'setApprovalForAll', args: [manager, false] })] as TransactionStep]),
+  ]);
+  const importIds = m.inWallet.slice(0, 16);
   const crownTime = m.exit.crownedUntil ? new Date(Number(m.exit.crownedUntil) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
   const go = (id: string) => { setAt(id); document.getElementById(`set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   const budget = (cap: bigint, rate: bigint, now: bigint) => `${eth(now, 4)} of ${eth(cap, 3)} ETH · ${eth(rate, 3)} ETH a day`;
@@ -1249,15 +1262,19 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => exitWork('Turn packs into ETH', 'liquidate', 16n)}>Turn into ETH</button>
             </SRow>
           </>}
-          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.` : 'Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. Your pack counts stay, so replacements are built unless you pause new listings or lower the counts.'} value={String(m.book.listed)}>
+          {!m.exiting && m.exit.ids.length > 0 && <SRow label="Send listed packs to your wallet" desc={m.exit.crownedUntil ? `Takes up to 16 packs off FWA and sends them to you, without exit mode. Your top-ranked pack can leave without FWA's 1% fee from ${crownTime}. ${sendNote}` : `Takes up to 16 packs off FWA and sends them to you, without exit mode. You pay the gas. ${sendNote}`} value={String(m.book.listed)}>
             <button className="btn sec" disabled={busy || !owner} onClick={() => tx.send('Send packs to your wallet', [
+              ...(sendsAll && !m.listingPaused ? [['Pause new listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [true] })] as TransactionStep] : []),
               ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [m.exit.ids] })],
               ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(m.exit.ids.length)] })],
-            ])}>{tx.busy?.startsWith('Unlist packs') || tx.busy?.startsWith('Send packs') ? `${tx.busy}…` : `Send ${m.exit.ids.length} pack${m.exit.ids.length === 1 ? '' : 's'}`}</button>
+            ])}>{tx.busy?.startsWith('Pause new listings') || tx.busy?.startsWith('Unlist packs') || tx.busy?.startsWith('Send packs') ? `${tx.busy}…` : `Send ${m.exit.ids.length} pack${m.exit.ids.length === 1 ? '' : 's'}`}</button>
           </SRow>}
           <SRow label="Idle packs" desc="Takes unlisted packs to your wallet." value={String(m.book.idle)}>
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
           </SRow>
+          {m.inWallet.length > 0 && <SRow label="Packs in your wallet" desc={`Moves packs from your wallet back into the manager, up to 16 per transaction. ${m.listingPaused || m.exiting ? 'They are listed once new listings resume.' : 'Keepers list them again.'}`} value={String(m.inWallet.length)}>
+            <button className="btn sec" disabled={busy || !owner} onClick={() => importPacks(importIds)}>{tx.busy?.startsWith('Approve packs') || tx.busy?.startsWith('Import packs') || tx.busy?.startsWith('Remove approval') ? `${tx.busy}…` : `Import ${importIds.length} pack${importIds.length === 1 ? '' : 's'}`}</button>
+          </SRow>}
         </>)}
         {group('numbers', 'Numbers', 'The settings the manager was created with.', <>
           <SRow label="Backing" desc="Keepers list each pack at this multiple of its value. New listings use it; listed packs keep theirs." value={`${(m.params.backingRatioBps / 10_000).toFixed(4)}× pack value`}
