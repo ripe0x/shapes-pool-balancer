@@ -69,6 +69,22 @@ const EARNINGS_ACCRUED = parseAbiItem('event EarningsAccrued(address indexed dep
 export const MANAGER_CREATED = parseAbiItem('event ManagerCreated(address indexed manager, address indexed owner, uint256 indexed index, uint256 funding)');
 const OWNERSHIP_TRANSFERRED = parseAbiItem('event OwnershipTransferred(address indexed oldOwner, address indexed newOwner)');
 const claimedAbi = parseAbi(['event Claimed(address indexed holder, uint256 amount)']);
+const PACK_TRANSFER = parseAbiItem('event Transfer(address indexed from, address indexed to, uint256 indexed id)');
+export const packsNftAbi = parseAbi([
+  'function ownerOf(uint256 id) view returns (address)', 'function claimantOf(uint256 id) view returns (address)',
+  'function isApprovedForAll(address owner, address operator) view returns (bool)', 'function setApprovalForAll(address operator, bool approved)',
+]);
+
+/** Sealed packs `holder` received since `from` and still holds: what `importPacks` can take in, ascending. */
+async function walletPacks(pub: Pub, packs: Address, holder: Address, from: bigint, blockNumber: bigint) {
+  const logs = await accountLogs(pub, packs, [PACK_TRANSFER], from, blockNumber, { to: holder });
+  const ids = [...new Set(logs.map((l) => argsOf<{ id: bigint }>(l).id))].sort((a, b) => (a < b ? -1 : 1));
+  const r = (functionName: 'ownerOf' | 'claimantOf', id: bigint) =>
+    pub.readContract({ address: packs, abi: packsNftAbi, functionName, args: [id], blockNumber }).catch(() => undefined);
+  const ok = await Promise.all(ids.map(async (id) => (await r('ownerOf', id))?.toLowerCase() === holder.toLowerCase()
+    && (await r('claimantOf', id)) === '0x0000000000000000000000000000000000000000'));
+  return ids.filter((_, i) => ok[i]);
+}
 
 type Pub = PublicClient;
 type Params = { reserve: bigint; tvlCap: bigint; gasCeiling: bigint; essentialCeiling: bigint; workFee: bigint; minEdgeBps: number;
@@ -245,12 +261,15 @@ export async function readManager(pub: Pub, manager: Address) {
   const total = (name: string) => named(logs, name).reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
   // FWA credits a listing's fees (EarningsAccrued) whenever they are claimed or the listing settles, so
   // credited plus still-pending on active listings is every draw fee earned, each counted once.
+  const packs = await r<Address>('packs');
+  const inWallet = await walletPacks(pub, packs, owner, deploymentBlock, blockNumber);
+  const inWalletApproved = inWallet.length > 0 && await pub.readContract({ address: packs, abi: packsNftAbi, functionName: 'isApprovedForAll', args: [owner, manager], blockNumber });
   const accrued = (await accountLogs(pub, fwa, [EARNINGS_ACCRUED], deploymentBlock, blockNumber, { depositor: manager }))
     .reduce((t, l) => t + argsOf<{ amount: bigint }>(l).amount, 0n);
   return {
     manager, owner, blockNumber, baseFee: block.baseFeePerGas ?? 0n, chainTime: Number(block.timestamp), deploymentBlock, pool, listingPaused, exiting, params, budget, edge, mintFee, book, balance: book.freeEth, design, held, exit,
     ...outcomes(updates, keeps), keeperPay: total('KeeperPaid'), tokensBurned: total('TokensBurned'), withdrawn: total('Withdrawn'),
-    feesEarned: accrued + book.pendingFees,
+    feesEarned: accrued + book.pendingFees, packs, inWallet, inWalletApproved,
   };
 }
 
