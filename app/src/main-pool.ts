@@ -110,7 +110,10 @@ async function accountLogs(pub: Pub, address: Address, events: readonly unknown[
   const cached = logCache.get(key);
   if (cached && cached.through >= to) return cached.logs.filter((l) => l.blockNumber! <= to);
   const range = incrementalRange(cached?.through, from, 64n);
-  const fresh = await pub.getLogs({ address, events: events as never, args: args as never, fromBlock: range.from, toBlock: to }) as unknown as EventLog[];
+  // viem applies `args` only with a single `event`; with `events` it silently fetches every log of those events.
+  const filter = args ? { event: events[0] as never, args: args as never } : { events: events as never };
+  if (args && events.length !== 1) throw new Error('accountLogs: args need exactly one event');
+  const fresh = await pub.getLogs({ address, ...filter, fromBlock: range.from, toBlock: to }) as unknown as EventLog[];
   const logs = [...(cached?.logs.filter((l) => l.blockNumber! <= range.keepThrough) ?? []), ...fresh];
   logCache.set(key, { through: to, logs });
   return logs;
