@@ -3,7 +3,7 @@ import type { TransactionStep } from './tx';
 import { useAccount, usePublicClient } from 'wagmi';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { formatEther, parseEther, type Address, type Hash } from 'viem';
-import { packManagerAbi, packManagerFactoryAbi, packVaultAbi } from '../../shared/main-pool-abi';
+import { fwaV2Abi, packManagerAbi, packManagerFactoryAbi, packVaultAbi } from '../../shared/main-pool-abi';
 import { chain } from './chain';
 import { explain } from './errors';
 import { creationNotSubmitted } from './creation';
@@ -21,7 +21,7 @@ import {
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
   collectCalls,
-  packsNftAbi, designAfterSend, withGasCeiling, withKeeperBudget,
+  packsNftAbi, designAfterSend, withGasCeiling, withKeeperBudget, buildsOff, withBuilds, waitForSettledDraws,
 } from './main-pool';
 
 export type MainTab = 'overview' | 'vault' | 'manager';
@@ -878,7 +878,8 @@ const listedBySize = (m: LiveManager) => {
 function useTargetFunding(m: LiveManager) {
   const target = decodeMix(m.design);
   const costs = usePackCosts(sizesOf(target), m.params, String(m.mintFee));
-  const toBuild: PackMix = Object.fromEntries(sizesOf(target).map((u) => [u, Math.max(0, target[u] - (m.held[u] ?? 0))]));
+  // With new builds off nothing is built, so nothing is missing or short.
+  const toBuild: PackMix = Object.fromEntries(sizesOf(target).map((u) => [u, buildsOff(m.params) ? 0 : Math.max(0, target[u] - (m.held[u] ?? 0))]));
   const build = costs && !costs.error ? costParts(toBuild, costs.perPack)?.total : undefined;
   const needed = build === undefined ? undefined : build + m.params.reserve;
   const short = needed !== undefined && needed > m.balance ? needed - m.balance : 0n;
@@ -891,14 +892,23 @@ function useTargetFunding(m: LiveManager) {
 function useOwnerBuild(m: LiveManager, manager: Address, tx: ManagerTx) {
   const pub = usePublicClient();
   const target = decodeMix(m.design);
-  const calls = buildCalls(target, m.held, MAX_BUILD_BATCH);
+  const calls = buildsOff(m.params) ? [] : buildCalls(target, m.held, MAX_BUILD_BATCH);
   const idle = m.book.idle;
-  if (!pub || m.exiting || m.listingPaused || (calls.length === 0 && idle === 0)) return undefined;
+  const able = !!pub && !m.exiting && !m.listingPaused && (calls.length > 0 || idle > 0);
+  const unsettled = useUnsettledDraws(able ? manager : undefined);
+  if (!pub || !able) return undefined;
   const B = { address: manager, abi: packManagerAbi } as const;
   const read = <T,>(functionName: string, args: unknown[] = []) => pub.readContract({ ...B, functionName: functionName as never, args: args as never }) as Promise<T>;
   const hash = () => read<`0x${string}`>('configurationHash');
+  // The button is disabled while draws settle (below); a draw can still start between steps of one run, so each step
+  // also waits them out rather than failing in the wallet.
+  const settled = async () => {
+    const fwa = await read<Address>('fwa');
+    await waitForSettledDraws(() => pub.readContract({ address: fwa, abi: fwaV2Abi, functionName: 'unsettledAcquisitionCount' }) as Promise<bigint>);
+  };
   const steps: [string, () => Promise<`0x${string}`>][] = [];
   if (idle > 0) steps.push([`List ${idle} returned pack${idle === 1 ? '' : 's'}`, async () => {
+    await settled();
     const n = Number(await read<bigint>('idlePackCount'));
     // `list` relists from the end of the idle list.
     const ids = await Promise.all(Array.from({ length: Math.min(n, MAX_LIST_BATCH) }, (_, i) => read<bigint>('idlePackAt', [BigInt(n - 1 - i)])));
@@ -910,12 +920,44 @@ function useOwnerBuild(m: LiveManager, manager: Address, tx: ManagerTx) {
     return tx.write({ ...B, functionName: 'list', args: [proposals, 0n, await hash()] });
   }]);
   for (const c of calls) steps.push([`Build ${c.count} ${sizeLabel(c.units)}${c.count === 1 ? '' : 's'}`, async () => {
+    await settled();
     const [, backing, ok] = await read<readonly [bigint, bigint, boolean]>('edge', [BigInt(c.units)]);
     if (!ok) throw new Error("FWA's terms don't allow new packs right now.");
     return tx.write({ ...B, functionName: 'build', args: [BigInt(c.units), Array<bigint>(c.count).fill(backing), 0n, await hash()] });
   }]);
-  const label = 'Build and list now';
-  return { label, run: () => tx.send(label, steps), busy: !!tx.busy };
+  const label = calls.length ? 'Build and list now' : `List ${idle} returned pack${idle === 1 ? '' : 's'} now`;
+  const settling = !!unsettled && unsettled > 0n;
+  const gwei = (w: bigint) => (Number(w) / 1e9).toFixed(2);
+  const note = settling
+    ? `FWA doesn't take new listings while ${unsettled} draw${unsettled === 1n ? '' : 's'} wait for their random number. That usually clears within a minute; this button turns back on by itself.`
+    : m.baseFee > m.params.gasCeiling
+      ? `Builds and lists from your wallet now. Gas is ${gwei(m.baseFee)} gwei: you pay it, and the manager pays you back at up to its ${gwei(m.params.gasCeiling)} gwei ceiling.`
+      : 'Builds and lists from your wallet now; you pay the gas and the manager pays you its keeper rate.';
+  return { label: settling ? 'Waiting for FWA draws to settle' : label, run: () => tx.send(label, steps), busy: !!tx.busy, blocked: settling, note };
+}
+
+/** FWA's unsettled draw count, polled while the owner could build or list: build and list revert (Nothing) while it
+ *  is above zero. Undefined until the first read, or when the read fails, so the button never waits on a dead RPC. */
+function useUnsettledDraws(manager: Address | undefined) {
+  const pub = usePublicClient();
+  const [n, setN] = useState<{ manager: Address; count: bigint }>();
+  useEffect(() => {
+    if (!pub || !manager) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      try {
+        const fwa = await pub.readContract({ address: manager, abi: packManagerAbi, functionName: 'fwa' }) as Address;
+        const count = await pub.readContract({ address: fwa, abi: fwaV2Abi, functionName: 'unsettledAcquisitionCount' }) as bigint;
+        if (live) setN({ manager, count });
+      } catch { if (live) setN(undefined); }
+      // Poll quickly while draws settle, slowly otherwise.
+      if (live) timer = setTimeout(tick, document.hidden ? 30_000 : 4_000);
+    };
+    void tick();
+    return () => { live = false; clearTimeout(timer); };
+  }, [pub, manager]);
+  return n && n.manager === manager ? n.count : undefined;
 }
 const MAX_BUILD_BATCH = 4;  // VaultLib.MAX_BUILD_BATCH
 const MAX_LIST_BATCH = 8;   // VaultLib.MAX_LIST_BATCH
@@ -928,7 +970,7 @@ function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manag
   const { target, short: short_ } = useTargetFunding(m);
   const total = packCount(target);
   const listed = m.book.listed;
-  const show = !m.exiting && total > 0 && listed < total && m.keeps === 0 && m.bids === 0;
+  const show = !m.exiting && !buildsOff(m.params) && total > 0 && listed < total && m.keeps === 0 && m.bids === 0;
   const own = useOwnerBuild(m, manager, tx);
   useEffect(() => {
     if (!show || !pub || !MANAGER_FACTORY) return;
@@ -945,7 +987,7 @@ function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manag
   const stalled = short_ > 0n;
   const waiting = m.listingPaused ? 'Listing is paused in Settings.'
     : !m.edge[2] ? "FWA's terms don't allow new packs right now. The keeper builds them once they do."
-      : gasHigh ? `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above your ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Building resumes when gas falls.`
+      : gasHigh ? `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above your ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Keepers resume when gas falls, or build now yourself and pay the gas.`
         : undefined;
   const working = !stalled && !waiting;
   const url = created && chain.id === 1 ? `https://etherscan.io/tx/${created.hash}` : undefined;
@@ -979,8 +1021,8 @@ function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manag
     <div className="setup-side">
       <span className="lbl">WHILE YOU WAIT</span>
       {owner && own && !stalled && <>
-        <button className={`btn${own.busy ? ' busy' : ''}`} disabled={own.busy} onClick={own.run}>{own.busy ? `${tx.busy}…` : own.label}</button>
-        <p className="note">Builds and lists from your wallet now; you pay the gas and the manager pays you its keeper rate.</p>
+        <button className={`btn${own.busy ? ' busy' : ''}`} disabled={own.busy || own.blocked} onClick={own.run}>{own.busy ? `${tx.busy}…` : own.label}</button>
+        <p className="note" aria-live="polite">{own.note}</p>
       </>}
       {minutes !== undefined && <p className="note">Created {minutes < 1 ? 'just now' : `${minutes} minute${minutes === 1 ? '' : 's'} ago`}.</p>}
       <div className="setup-links">
@@ -1025,8 +1067,9 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
         </div>
 
         <div className="blk">
-          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <span>{own && <button className="link" disabled={own.busy} onClick={own.run} style={{ marginRight: 16 }}>{own.busy ? `${tx.busy}…` : own.label}</button>}<button className="link" onClick={() => setTab('packs')}>Change packs</button></span>}</div>
+          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <span>{own && <button className="link" disabled={own.busy || own.blocked} title={own.note} onClick={own.run} style={{ marginRight: 16 }}>{own.busy ? `${tx.busy}…` : own.label}</button>}<button className="link" onClick={() => setTab('packs')}>Change packs</button></span>}</div>
           <p className="desc">Your target mix against what's listed on FWA now. Each draw picks one listing; packs with lower backing come up more often.</p>
+          {owner && own?.blocked && <p className="note" aria-live="polite">{own.note}</p>}
           {items.length || missing.length ? <InventoryGrid items={items} missing={missing} /> : <p className="foot">No packs are listed on FWA right now.</p>}
           <div className="ptab" role="table" aria-label="Packs">
             <div className="tr th" role="row"><span>Pack</span><span>Listed</span><span>Chance per draw</span></div>
@@ -1161,12 +1204,16 @@ function EditPacks({ m, manager, tx, onDone }: { m: LiveManager; manager: Addres
   const changed = design !== m.design;
   const M = { address: manager, abi: packManagerAbi } as const;
   // The design sets counts; packUnitsMask must admit exactly the chosen sizes, so it changes with them when needed.
-  const actions = [changed && 'Save the pack counts', mask !== m.params.packUnitsMask && 'allow the new pack sizes', changed && shortBy > 0n && `deposit ${eth(shortBy, 5)} ETH`].filter(Boolean) as string[];
+  // With new builds off the mask stays zero and nothing is deposited: the counts apply when builds are turned on.
+  const off = buildsOff(m.params);
+  const maskChange = !off && mask !== m.params.packUnitsMask;
+  const deposit = off ? 0n : shortBy;
+  const actions = [changed && 'Save the pack counts', maskChange && 'allow the new pack sizes', changed && deposit > 0n && `deposit ${eth(deposit, 5)} ETH`].filter(Boolean) as string[];
   const save = async () => {
     const steps = [() => tx.write({ ...M, functionName: 'setDesign', args: [design] })];
-    if (mask !== m.params.packUnitsMask) steps.push(async () => tx.write({ ...M, functionName: 'setParams',
+    if (maskChange) steps.push(async () => tx.write({ ...M, functionName: 'setParams',
       args: [{ ...m.params, packUnitsMask: mask }, await pub!.readContract({ ...M, functionName: 'configurationHash' })] } as never));
-    if (shortBy > 0n) steps.push(() => tx.transfer(manager, shortBy));
+    if (deposit > 0n) steps.push(() => tx.transfer(manager, deposit));
     if (await tx.send('Save changes', steps)) onDone();
   };
   const figureEth = (w: bigint | undefined) => (w === undefined
@@ -1358,7 +1405,14 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
             </div>}
           </SRow>
           <SRow label="Operating reserve" value={`${eth(m.params.reserve, 5)} ETH`} />
-          <SRow label="Pack sizes allowed" value={`${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
+          <SRow label="Build new packs" desc={buildsOff(m.params)
+              ? 'Keepers only relist packs the manager holds: returned and imported packs. A pack a buyer keeps is not replaced; its ETH stays in the manager for you to withdraw.'
+              : 'Keepers mint Shapes into new packs up to your counts, and replace a pack a buyer keeps. Turn off to only relist packs the manager holds.'}
+            value={buildsOff(m.params) ? 'Off' : 'On'}>
+            {owner && <button className="btn sec" disabled={busy} onClick={() => saveParams(buildsOff(m.params) ? 'Turn on new builds' : 'Turn off new builds', withBuilds(m.params, m.design, buildsOff(m.params)))}>
+              {tx.busy?.startsWith('Turn ') ? 'Sending…' : buildsOff(m.params) ? 'Turn on' : 'Turn off'}</button>}
+          </SRow>
+          <SRow label="Pack sizes allowed" value={buildsOff(m.params) ? 'None while new builds are off' : `${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
           <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily. A higher gas ceiling spends it faster while gas is high." value={budget(m.params.routineCap, m.params.routineRate, m.budget)}
             meta="Up to 0.3 ETH, refilling up to 0.02 ETH a day. Raising it adds no ETH now: the budget refills at the daily rate.">
             {owner && <div className="row" style={{ justifyContent: 'flex-end' }}>
