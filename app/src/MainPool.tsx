@@ -21,7 +21,7 @@ import {
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
   collectCalls,
-  packsNftAbi, designAfterSend,
+  packsNftAbi, designAfterSend, withGasCeiling, withKeeperBudget,
 } from './main-pool';
 
 export type MainTab = 'overview' | 'vault' | 'manager';
@@ -1255,8 +1255,19 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
   const [ratio, setRatio] = useState((m.params.backingRatioBps / 10_000).toFixed(2));
   const ratioBps = Math.round(Number(ratio) * 10_000);
   const ratioOk = ratio.trim() !== '' && ratioBps >= 10_600 && ratioBps <= 10_900;
-  const saveRatio = () => tx.send('Change backing', [async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setParams',
-    args: [{ ...m.params, backingRatioBps: ratioBps }, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)]);
+  // One setParams with every other setting unchanged, bound to the configuration the manager holds now.
+  const saveParams = (name: string, next: typeof m.params) => tx.send(name, [async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setParams',
+    args: [next, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)]);
+  const saveRatio = () => saveParams('Change backing', { ...m.params, backingRatioBps: ratioBps });
+  // Keepers wait while basefee + tip is above the ceiling, so a higher one keeps packs relisted through gas spikes.
+  const gwei = (w: bigint) => String(Number(w) / 1e9);
+  const [ceiling, setCeiling] = useState(gwei(m.params.gasCeiling));
+  const ceilingNext = withGasCeiling(m.params, ceiling);
+  const ceilingChanged = !!ceilingNext && (ceilingNext.gasCeiling !== m.params.gasCeiling || ceilingNext.essentialCeiling !== m.params.essentialCeiling);
+  const [cap, setCap] = useState(formatEther(m.params.routineCap));
+  const [rate, setRate] = useState(formatEther(m.params.routineRate));
+  const budgetNext = withKeeperBudget(m.params, cap, rate);
+  const budgetChanged = !!budgetNext && (budgetNext.routineCap !== m.params.routineCap || budgetNext.routineRate !== m.params.routineRate);
   // Exit work is unpaid (minPay 0) and no keeper does it: the owner sends it and pays the gas.
   const exitWork = (name: string, fn: 'unlist' | 'liquidate', first: unknown) => tx.send(name, [async () => {
     const expected = await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' });
@@ -1348,8 +1359,21 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
           </SRow>
           <SRow label="Operating reserve" value={`${eth(m.params.reserve, 5)} ETH`} />
           <SRow label="Pack sizes allowed" value={`${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
-          <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily." value={budget(m.params.routineCap, m.params.routineRate, m.budget)} />
-          <SRow label="Gas ceiling" desc="Keepers are paid at most this gas price. Above it, routine work waits." value={`${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei`} />
+          <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily. A higher gas ceiling spends it faster while gas is high." value={budget(m.params.routineCap, m.params.routineRate, m.budget)}
+            meta="Up to 0.3 ETH, refilling up to 0.02 ETH a day. Raising it adds no ETH now: the budget refills at the daily rate.">
+            {owner && <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <div className="field" style={{ width: 120 }}><input aria-label="Keeper budget, ETH" type="number" min="0.001" max="0.3" step="0.005" value={cap} onChange={(e) => setCap(e.target.value)} /><span className="u">ETH</span></div>
+              <div className="field" style={{ width: 150 }}><input aria-label="Keeper budget refill, ETH a day" type="number" min="0.001" max="0.02" step="0.001" value={rate} onChange={(e) => setRate(e.target.value)} /><span className="u">ETH/day</span></div>
+              <button className="btn sec" disabled={busy || !budgetChanged} onClick={() => saveParams('Change keeper budget', budgetNext!)}>{tx.busy?.startsWith('Change keeper budget') ? 'Sending…' : 'Apply'}</button>
+            </div>}
+          </SRow>
+          <SRow label="Gas ceiling" desc="Keepers are paid at most this gas price. Above it, routine work waits: returned packs are not relisted until gas falls. A higher ceiling keeps them listed through spikes; you pay more only while gas is that high." value={`${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei`}
+            meta="Between 0.2 and 2 gwei.">
+            {owner && <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <div className="field" style={{ width: 120 }}><input aria-label="Gas ceiling, gwei" type="number" min="0.2" max="2" step="0.1" value={ceiling} onChange={(e) => setCeiling(e.target.value)} /><span className="u">gwei</span></div>
+              <button className="btn sec" disabled={busy || !ceilingChanged} onClick={() => saveParams('Change gas ceiling', ceilingNext!)}>{tx.busy?.startsWith('Change gas ceiling') ? 'Sending…' : 'Apply'}</button>
+            </div>}
+          </SRow>
           <SRow label="Minimum edge" desc="New packs are listed only while FWA's terms give at least this margin on a pick." value={`${(m.params.minEdgeBps / 100).toFixed(2)}%`} />
           <SRow label="Shapes mint fee" desc={m.mintFee > m.params.acceptedMintFee ? `Shapes raised its fee above the ${eth(m.params.acceptedMintFee, 6)} ETH this manager accepted. New packs are not built until you accept it.` : `This manager accepts up to ${eth(m.params.acceptedMintFee, 6)} ETH a Shape.`} value={`${eth(m.mintFee, 6)} ETH a Shape`}>
             {owner && m.mintFee > m.params.acceptedMintFee && <button className="btn sec" disabled={busy} onClick={() => tx.send('Accept mint fee', [async () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'acceptMintFee',
