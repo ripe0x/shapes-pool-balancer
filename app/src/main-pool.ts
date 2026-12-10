@@ -103,6 +103,27 @@ export function withKeeperBudget<P extends BudgetParams>(p: P, cap: string, rate
   return { ...p, routineCap: c, routineRate: r };
 }
 
+/** New builds are off when the manager admits no pack size: keepers and the owner can only relist packs it holds. */
+export const buildsOff = (p: { packUnitsMask: bigint }) => p.packUnitsMask === 0n;
+/** Params with new builds switched on (the design's sizes) or off (no sizes). Off stops fresh mints, so a kept pack is
+ *  not replaced; returned and imported packs still relist (ScanLib: a zero mask quotes no build; listing ignores it). */
+export function withBuilds<P extends { packUnitsMask: bigint }>(p: P, design: bigint, on: boolean): P {
+  return { ...p, packUnitsMask: on ? encodeMix(decodeMix(design)).mask : 0n };
+}
+
+/** Build and list revert (Nothing) while FWA has draws awaiting their random word. They settle within a minute or
+ *  two, so the owner's own run waits for that before it asks the wallet to sign. */
+export async function waitForSettledDraws(unsettled: () => Promise<bigint>, onWait?: (n: bigint) => void,
+  { tries = 40, delayMs = 4_000 } = {}) {
+  for (let i = 0; i < tries; i++) {
+    const n = await unsettled();
+    if (n === 0n) return;
+    onWait?.(n);
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  throw new Error("FWA is still settling draws, so it can't take new listings yet. Try again in a minute.");
+}
+
 // Events the strategy libraries emit by DELEGATECALL: they are logged by the account but absent from its ABI.
 const KEEPER_PAID = parseAbiItem('event KeeperPaid(address indexed keeper, uint256 amount)');
 const TOKENS_BURNED = parseAbiItem('event TokensBurned(uint256 amount)');
@@ -336,10 +357,11 @@ export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'ed
   target?: { missing: number; short: bigint }) {
   if (m.exiting) return { head: 'Exiting.', body: 'Listing is paused. Unlist your packs and turn them into ETH in Settings.' };
   if (m.listingPaused) return { head: 'Listing paused.', body: 'Listed packs stay listed. New packs are not built.' };
-  if (m.mintFee > m.params.acceptedMintFee) {
+  const off = buildsOff(m.params);
+  if (!off && m.mintFee > m.params.acceptedMintFee) {
     return { head: 'Building stopped.', body: `The Shapes mint fee rose to ${trim(m.mintFee)} ETH. Accept it in Settings to build new packs.` };
   }
-  if (!m.edge[2]) return { head: 'New investment paused.', body: "FWA conditions don't allow new packs right now. Withdrawals still work." };
+  if (!off && !m.edge[2]) return { head: 'New investment paused.', body: "FWA conditions don't allow new packs right now. Withdrawals still work." };
   const work = m.book.idle > 0 || (target?.missing ?? 0) > 0;
   if (work && m.baseFee > m.params.gasCeiling) {
     return { head: 'Waiting for gas.', body: `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above this manager's ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Keepers resume when it falls, or build now yourself.` };
@@ -348,6 +370,9 @@ export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'ed
     return { head: 'Relisting.', body: `${m.book.idle} returned pack${m.book.idle === 1 ? '' : 's'} wait for the next keeper run, or list them now yourself.` };
   }
   const need = cost === undefined ? 0n : cost + m.params.reserve;
+  if (off) {
+    return { head: 'Listing.', body: `${m.book.listed} pack${m.book.listed === 1 ? '' : 's'} on FWA's main pool. New builds are off, so a kept pack is not replaced. Returned packs still relist.` };
+  }
   if (m.book.listed === 0 && m.book.idle === 0 && cost !== undefined && m.balance < need) {
     return { head: 'Not enough ETH to list.', body: `Add at least ${trim(need - m.balance)} ETH to build a pack.`, short: need - m.balance };
   }

@@ -1,6 +1,6 @@
 import { parseEther } from 'viem';
 import { describe, expect, it } from 'vitest';
-import { MANAGER_PARAMS, POSITION_VALUE, ROUTINE_CAP_MAX, withGasCeiling, withKeeperBudget, buildCalls, collectCalls, creationState, designAfterSend, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
+import { MANAGER_PARAMS, POSITION_VALUE, ROUTINE_CAP_MAX, withGasCeiling, withKeeperBudget, withBuilds, buildsOff, waitForSettledDraws, buildCalls, collectCalls, creationState, designAfterSend, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
 
 const eth = parseEther;
 
@@ -172,5 +172,34 @@ describe('owner keeper settings (bounds mirror VaultLib)', () => {
     expect(withKeeperBudget(p, '0.1', '0.021')).toBeUndefined();
     expect(withKeeperBudget(p, '0', '0.01')).toBeUndefined();
     expect(withKeeperBudget(p, '0.1', '')).toBeUndefined();
+  });
+});
+
+describe('new builds toggle', () => {
+  const p = { ...MANAGER_PARAMS, packUnitsMask: 8n };
+  const design = 17n << 24n; // 17 packs of 0.03 ETH
+  it('turns builds off with a zero mask and back on with the design sizes', () => {
+    const off = withBuilds(p, design, false);
+    expect(off.packUnitsMask).toBe(0n);
+    expect(buildsOff(off)).toBe(true);
+    expect(withBuilds(off, design, true).packUnitsMask).toBe(8n);
+    expect(withBuilds(off, (2n << 24n) | (1n << 40n), true).packUnitsMask).toBe((1n << 3n) | (1n << 5n));
+    expect(off.gasCeiling).toBe(p.gasCeiling);
+  });
+  it('reports listing without replacement while builds are off, even with a raised mint fee', () => {
+    const m = { exiting: false, listingPaused: false, edge: [0n, 0n, false], book: { listed: 2, idle: 0 }, balance: 0n, params: { ...p, packUnitsMask: 0n }, mintFee: p.acceptedMintFee + 1n, baseFee: 0n };
+    expect(managerStatus(m as never, 1n, { missing: 0, short: 0n }).body).toMatch(/New builds are off/);
+  });
+});
+
+describe('waitForSettledDraws', () => {
+  it('returns once FWA has no unsettled draws', async () => {
+    const seen = [3n, 1n, 0n];
+    const waits: bigint[] = [];
+    await waitForSettledDraws(async () => seen.shift()!, (n) => waits.push(n), { delayMs: 0 });
+    expect(waits).toEqual([3n, 1n]);
+  });
+  it('gives up with a clear message', async () => {
+    await expect(waitForSettledDraws(async () => 2n, undefined, { tries: 2, delayMs: 0 })).rejects.toThrow(/still settling draws/);
   });
 });
