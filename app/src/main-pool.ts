@@ -1,4 +1,4 @@
-import { decodeEventLog, getAddress, parseAbi, parseAbiItem, parseEther, type Address, type Hash, type PublicClient } from 'viem';
+import { decodeEventLog, getAddress, parseAbi, parseAbiItem, parseEther, parseUnits, type Address, type Hash, type PublicClient } from 'viem';
 import { simulateCalls } from 'viem/actions';
 import { fwaV2Abi, packManagerAbi, packManagerFactoryAbi, packVaultAbi } from '../../shared/main-pool-abi';
 import { shapesAbi } from '../../shared/abi';
@@ -69,6 +69,39 @@ export const MANAGER_PARAMS = {
   minDistribution: 10000000000000000n,
   gasSchedule: { checkpoint: 500000, allocationEntry: 6000, allocationRead: 30000, build: 540000, buildPack: 300000, buildShape: 130000, list: 380000, listed: 825000, sync: 125000, requiredTail: 120000, distributionProof: 80000, journal: 22000, scan: 30000, selected: 225000, synced: 285000, pruned: 45000, unlist: 340000, unlisted: 285000, harvested: 80000, credit: 40000, fund: 40000, overhead: 50000 },
 } as const;
+
+/** Owner range for a manager's keeper gas ceiling. PackAccount accepts up to 50 gwei (VaultLib.MAX_GAS_CEILING);
+ *  the app offers 0.2 to 2 gwei. */
+export const GAS_CEILING_MIN = 200_000_000n;
+export const GAS_CEILING_MAX = 2_000_000_000n;
+/** VaultLib.MAX_ROUTINE_CAP and MAX_ROUTINE_RATE: setParams reverts OutOfBounds above them. */
+export const ROUTINE_CAP_MAX = parseEther('0.3');
+export const ROUTINE_RATE_MAX = parseEther('0.02');
+
+function amount(s: string, decimals: number): bigint | undefined {
+  const t = s.trim();
+  if (!/^\d*\.?\d+$|^\d+\.$/.test(t)) return undefined;
+  try { return parseUnits(t, decimals); } catch { return undefined; }
+}
+
+type GasParams = { gasCeiling: bigint; essentialCeiling: bigint; maxTip: bigint };
+/** Params with the keeper gas ceiling set from a gwei string, or undefined outside 0.2 to 2 gwei. Routine and
+ *  essential work share one ceiling, as at creation; the tip is lowered if needed, since setParams requires
+ *  maxTip <= gasCeiling. */
+export function withGasCeiling<P extends GasParams>(p: P, gwei: string): P | undefined {
+  const c = amount(gwei, 9);
+  if (c === undefined || c < GAS_CEILING_MIN || c > GAS_CEILING_MAX) return undefined;
+  return { ...p, gasCeiling: c, essentialCeiling: c, maxTip: p.maxTip < c ? p.maxTip : c };
+}
+
+type BudgetParams = { routineCap: bigint; routineRate: bigint };
+/** Params with the keeper budget (cap and daily refill, ETH strings), or undefined if either is zero or above the
+ *  contract bound. Zero would stop paying keepers, which pausing listings already does explicitly. */
+export function withKeeperBudget<P extends BudgetParams>(p: P, cap: string, rate: string): P | undefined {
+  const c = amount(cap, 18), r = amount(rate, 18);
+  if (c === undefined || r === undefined || c === 0n || r === 0n || c > ROUTINE_CAP_MAX || r > ROUTINE_RATE_MAX) return undefined;
+  return { ...p, routineCap: c, routineRate: r };
+}
 
 // Events the strategy libraries emit by DELEGATECALL: they are logged by the account but absent from its ABI.
 const KEEPER_PAID = parseAbiItem('event KeeperPaid(address indexed keeper, uint256 amount)');

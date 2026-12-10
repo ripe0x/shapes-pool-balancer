@@ -1,6 +1,6 @@
 import { parseEther } from 'viem';
 import { describe, expect, it } from 'vitest';
-import { POSITION_VALUE, buildCalls, collectCalls, creationState, designAfterSend, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
+import { MANAGER_PARAMS, POSITION_VALUE, ROUTINE_CAP_MAX, withGasCeiling, withKeeperBudget, buildCalls, collectCalls, creationState, designAfterSend, depositShares, exitUnlistable, managerStatus, outcomes, packCost, packsFor, vaultStatus, type ManagerCreation } from './main-pool';
 
 const eth = parseEther;
 
@@ -146,5 +146,31 @@ describe('designAfterSend', () => {
   });
   it('never returns design 0, which would build without a count', () => {
     expect(designAfterSend(design({ 3: 2 }), pos, [1n, 2n, 4n])).toBeUndefined();
+  });
+});
+
+describe('owner keeper settings (bounds mirror VaultLib)', () => {
+  const p = { ...MANAGER_PARAMS };
+  it('sets both ceilings in gwei and keeps the tip', () => {
+    const q = withGasCeiling(p, '2')!;
+    expect([q.gasCeiling, q.essentialCeiling, q.maxTip]).toEqual([2_000_000_000n, 2_000_000_000n, 50_000_000n]);
+    expect(withGasCeiling(p, '0.2')!.gasCeiling).toBe(200_000_000n);
+    expect(withGasCeiling(p, '1.25')!.gasCeiling).toBe(1_250_000_000n);
+    expect(q.backingRatioBps).toBe(p.backingRatioBps);
+  });
+  it('lowers the tip to the ceiling so setParams accepts it', () => {
+    expect(withGasCeiling({ ...p, maxTip: 1_000_000_000n }, '0.5')!.maxTip).toBe(500_000_000n);
+  });
+  it('refuses ceilings outside 0.2 to 2 gwei and non-numbers', () => {
+    for (const s of ['0.19', '2.01', '', '-1', 'abc', '1e9', '0']) expect(withGasCeiling(p, s)).toBeUndefined();
+  });
+  it('sets the keeper budget within MAX_ROUTINE_CAP and MAX_ROUTINE_RATE', () => {
+    const q = withKeeperBudget(p, '0.1', '0.02')!;
+    expect([q.routineCap, q.routineRate]).toEqual([eth('0.1'), eth('0.02')]);
+    expect(withKeeperBudget(p, '0.3', '0.001')!.routineCap).toBe(ROUTINE_CAP_MAX);
+    expect(withKeeperBudget(p, '0.31', '0.01')).toBeUndefined();
+    expect(withKeeperBudget(p, '0.1', '0.021')).toBeUndefined();
+    expect(withKeeperBudget(p, '0', '0.01')).toBeUndefined();
+    expect(withKeeperBudget(p, '0.1', '')).toBeUndefined();
   });
 });
