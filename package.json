@@ -8,6 +8,8 @@
     "sim": "tsx sim/fund.ts",
     "keeper": "tsx keeper/keeper.ts",
     "dev": "vite --config app/vite.config.ts",
+    "dev:mainnet": "vite --config app/vite.config.ts --mode mainnet",
+    "preview:manager": "node scripts/preview-manager.mjs",
     "build:app": "vite build --config app/vite.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "keeper:e2e": "tsx keeper/e2e.ts",
