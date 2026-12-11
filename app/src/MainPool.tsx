@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { TransactionStep } from './tx';
 import { useAccount, usePublicClient } from 'wagmi';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
@@ -8,16 +8,16 @@ import { chain } from './chain';
 import { explain } from './errors';
 import { creationNotSubmitted } from './creation';
 import { createLatestRefresh } from './refresh';
-import { InventoryGrid, SHADES, TxLine, eth, oneIn, pctOf, short, txUrl, useTx, type InvItem } from './App';
+import { TxLine, eth, oneIn, short, txUrl, useTx } from './App';
 import { SRow } from './PoolSettings';
 import { weightOf } from '../../shared/planner';
 import { shapesAbi } from '../../shared/abi';
 import {
-  HAND_SIZES, MAX_PACKS, MAX_PER_SIZE, backingOf, decodeMix, encodeMix, mixText, packCount, presetMix, scaleMix, shareOf, sizeLabel, sizesOf,
-  type PackMix, type PackStyle,
+  HAND_SIZES, MAX_PACKS, MAX_PER_SIZE, PACK_STYLES, addMix, backingOf, decodeMix, encodeMix, fitMix, mixText, packCount, presetMix, scaleMix, shareOf,
+  sizeLabel, sizesOf, type PackMix, type PackStyle,
 } from '../../shared/manager-design';
 import {
-  MAIN_POOL_OPEN, MANAGER_CREATED, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
+  MAIN_POOL_OPEN, MANAGER_FACTORY, MANAGER_PARAMS, MIN_DEPOSIT, POSITION_VALUE, VAULT, checkCreation, clearManagerCreation,
   SHAPES, buildCalls, depositShares, findManagers, loadManagerCreation, managerStatus, packCost, packsFor, readMainPool, readManager, readVault,
   saveManagerCreation, vaultStatus, type CreationState, type Manager, type ManagerCreation, type Vault,
   collectCalls,
@@ -442,15 +442,16 @@ function CreationView({ record, state, onDiscard }: { record: ManagerCreation; s
   );
 }
 
+const READING = 'Reading current costs';
 const DRAFT_KEY = 'manager-draft';
-type MixDraft = { style?: PackStyle | null; mix?: PackMix };
-const loadMixDraft = (): MixDraft => { try { return (JSON.parse(localStorage.getItem(DRAFT_KEY) ?? 'null') as MixDraft | null) ?? {}; } catch { return {}; } };
+/** The create form as saved: a preset (`style`) or custom proportions (`mix`, with style null), and the typed amount. */
+type Draft = { style?: PackStyle | null; mix?: PackMix; amount?: string };
+const loadDraft = (): Draft => { try { return (JSON.parse(localStorage.getItem(DRAFT_KEY) ?? 'null') as Draft | null) ?? {}; } catch { return {}; } };
 const PACK_STYLE_TILES: { key: PackStyle; label: string; hint: string }[] = [
   { key: 'small', label: 'Small packs', hint: '0.03 ETH packs. Lowest entry.' },
   { key: 'balanced', label: 'Balanced', hint: '0.03, 0.05 and 0.10 ETH packs.' },
   { key: 'large', label: 'Large packs', hint: '0.10 ETH packs. One mint fee each.' },
 ];
-const DEFAULT_PACKS = 3;
 
 /** One pack's cost per size from PackManagerFactory.preview at the gas ceiling and the current mint fee: its Shapes,
  *  backing, mint fees, and in `total` also its build pay (opening cash less the reserve). Undefined until read.
@@ -492,141 +493,37 @@ function useMainPool() {
   return pool;
 }
 
-/** Pack shades as in the community designer: with several sizes the largest is white, the rest darkest first. */
-const shadeOf = (u: number, sizes: number[]): CSSProperties =>
-  ({ background: sizes.length > 1 && u === sizes[sizes.length - 1] ? '#fff' : SHADES[Math.min(SHADES.length - 1, sizes.indexOf(u))] });
-
-type MixView = { sizes: number[]; each: Record<number, number>; any: number; drawPrice: bigint; backing: (u: number) => bigint };
-/** A mix as the main pool would hold it: each pack's chance per draw is its weight over the pool's weight with the mix
- *  listed in place of `listedWeight`, the weight the manager lists now. */
-function mixView(mix: PackMix, pool: { totalWeight: bigint; drawPrice: bigint } | undefined, bps: number, listedWeight = 0n): MixView | undefined {
+/** Chance per draw that one of `mix`'s packs is picked once the mix is listed on the main pool. */
+function chanceOf(mix: PackMix, pool: { totalWeight: bigint } | undefined, bps: number) {
   if (!pool) return undefined;
+  const weight = (u: number) => weightOf(backingOf(u, bps));
   const sizes = sizesOf(mix);
-  const backing = (u: number) => backingOf(u, bps);
-  const total = pool.totalWeight - listedWeight + sizes.reduce((t, u) => t + weightOf(backing(u)) * BigInt(mix[u]), 0n);
-  const each = Object.fromEntries(sizes.map((u) => [u, shareOf(weightOf(backing(u)), total)]));
-  return { sizes, each, any: sizes.reduce((t, u) => t + each[u] * mix[u], 0), drawPrice: pool.drawPrice, backing };
+  const total = pool.totalWeight + sizes.reduce((t, u) => t + weight(u) * BigInt(mix[u]), 0n);
+  return sizes.reduce((t, u) => t + shareOf(weight(u), total) * mix[u], 0);
 }
 
-/** One square per pack, most numerous size first, as the community inventory. */
-function mixItems(mix: PackMix, view: MixView): InvItem[] {
-  return [...view.sizes].sort((a, b) => mix[b] - mix[a] || a - b).flatMap((u) => Array.from({ length: mix[u] }, (_, j) => ({
-    key: `${u}-${j}`, label: sizeLabel(u), nft: false, value: view.backing(u), price: view.backing(u), p: view.each[u],
-    mult: Number(view.backing(u)) / Number(view.drawPrice), style: shadeOf(u, view.sizes),
-  })));
-}
-
-/** The community designer's side blocks for a pack mix: the headline chance, the inventory or 100-draw grid with its
- *  key, and the main pool facts. */
-function usePackBlocks({ mix, view, note }: { mix: PackMix; view?: MixView; note?: string }) {
-  const [gridView, setGridView] = useState<'inventory' | 'draws'>('inventory');
-  const [showKey, setShowKey] = useState(false);
-  const other: CSSProperties = { boxShadow: 'inset 0 0 0 1px var(--line-control)' };
-  // Whole draws out of 100, largest remainder, the rest to other listings.
-  const groups = view ? view.sizes.map((u) => ({ u, raw: view.each[u] * mix[u] * 100 })) : [];
-  const whole = groups.map((g) => Math.floor(g.raw));
-  const spare = Math.round(groups.reduce((t, g) => t + g.raw, 0)) - whole.reduce((a, b) => a + b, 0);
-  groups.map((g, k) => [g.raw - whole[k], k] as const).sort((a, b) => b[0] - a[0]).slice(0, Math.max(0, spare)).forEach(([, k]) => whole[k]++);
-  const rest = 100 - whole.reduce((a, b) => a + b, 0);
-  const cells = [...groups.flatMap((g, k) => Array<CSSProperties>(whole[k]).fill(shadeOf(g.u, view!.sizes))), ...Array<CSSProperties>(rest).fill(other)];
-  const pay = (
-    <div>
-      <h2 className="side-h">Chance per draw</h2>
-      <div className="pay">{view && view.any > 0
-        ? <><span className="fig56">{oneIn(view.any)}</span><span className="u13">DRAWS</span></>
-        : <span className="fig56 ghost">—</span>}</div>
-      {view && view.any > 0 && note && <p className="note">{note}</p>}
-    </div>
-  );
-  const play = view && view.any > 0 ? (
-    <div className="players">
-      <div className="kv"><span className="k">Main pool draw price</span><span>{eth(view.drawPrice, 5)} ETH</span></div>
-    </div>
-  ) : null;
-  const grid = (
-    <div>
-      <div className="grid-head">
-        <div className="seg sm" role="group" aria-label="View">
-          <button aria-pressed={gridView === 'inventory' || !view} onClick={() => setGridView('inventory')}>Inventory</button>
-          <button aria-pressed={gridView === 'draws' && !!view} disabled={!view} onClick={() => setGridView('draws')}>Out of 100 draws</button>
-        </div>
-        {view && <button className="disclose key" aria-expanded={showKey} onClick={() => setShowKey(!showKey)}>Key {showKey ? '▴' : '▾'}</button>}
-      </div>
-      <div className="g20">
-        {!view ? null : gridView === 'inventory' ? <InventoryGrid items={mixItems(mix, view).slice(0, 100)} />
-          : <div className="grid100" aria-hidden="true">{cells.map((s, k) => <span key={k} style={s} />)}</div>}
-      </div>
-      {view && gridView === 'inventory' && packCount(mix) > 100 && <p className="note">+ {(packCount(mix) - 100).toLocaleString()} more</p>}
-      {view && showKey && (gridView === 'inventory' ? (
-        <div className="legend">
-          {view.sizes.map((u) => <div key={u}><span className="sw" style={shadeOf(u, view.sizes)} /><span><b>{mix[u]}</b> × {sizeLabel(u)} · each {oneIn(view.each[u])}</span></div>)}
-        </div>
-      ) : (
-        <div className="legend">
-          {groups.map((g, k) => <div key={g.u}><span className="sw" style={shadeOf(g.u, view.sizes)} /><span><b>{whole[k] === 0 ? '<1' : whole[k]}</b> pick one of your {sizeLabel(g.u)}s</span></div>)}
-          <div><span className="sw" style={other} /><span><b>{rest}</b> pick another listing</span></div>
-          <p className="note">Rounded to whole draws.</p>
-        </div>
-      ))}
-    </div>
-  );
-  return { pay, play, grid };
-}
-
-/** The pack mix controls, as in the community designer: a preset, the pack count it scales to, and exact counts by
- *  hand (which leave the preset). */
-function PackDesigner({ style, mix, view, onChange }: { style?: PackStyle; mix: PackMix; view?: MixView;
-  onChange: (style: PackStyle | undefined, mix: PackMix) => void }) {
-  const [byHand, setByHand] = useState(false);
+/** Exact pack counts by size. Any size can be zero. */
+function HandCounts({ mix, onChange }: { mix: PackMix; onChange: (mix: PackMix) => void }) {
   const total = packCount(mix);
-  const choose = (st: PackStyle) => onChange(st, presetMix(st, total));
-  const setTotal = (n: number) => onChange(style, style ? presetMix(style, n) : scaleMix(mix, n));
   const setCountAt = (u: number, n: number) => {
     const next = { ...mix, [u]: Math.max(0, Math.min(MAX_PER_SIZE, n)) };
     if (!next[u]) delete next[u];
-    onChange(undefined, next);
+    onChange(next);
   };
   const shown = [...new Set([...HAND_SIZES, ...sizesOf(mix)])].sort((a, b) => a - b);
   return (
-    <>
-      <div>
-        <div className="tiles three" role="group" aria-label="Pack style">
-          {PACK_STYLE_TILES.map((g) => (
-            <button key={g.key} aria-pressed={style === g.key} onClick={() => choose(g.key)}>
-              <span className="t">{g.label}</span><span className="s">{g.hint}</span>
-            </button>
-          ))}
-        </div>
-        <div className="row" style={{ marginTop: 14, gap: 16 }}>
-          <button className="disclose" aria-expanded={byHand} onClick={() => setByHand(!byHand)}>Adjust packs by hand {byHand ? '▴' : '▾'}</button>
-          {!style && total > 0 && <span className="note">Custom: {mixText(mix)}</span>}
-        </div>
-        {byHand && (
-          <div style={{ marginTop: 14 }}>
-            <p className="note" style={{ marginBottom: 6 }}>Exact pack counts. Any size can be zero. Bigger packs need more ETH and come up less often.</p>
-            {shown.map((u) => {
-              const b = view && mix[u] ? view.backing(u) : undefined;
-              return (
-                <div className="mixrow" key={u}>
-                  <div><div className="t">{sizeLabel(u)}</div>{b !== undefined && <div className="s">Each {oneIn(view!.each[u])} draws</div>}</div>
-                  <div className="stepper end">
-                    <button aria-label={`One fewer ${sizeLabel(u)}`} disabled={!mix[u]} onClick={() => setCountAt(u, (mix[u] ?? 0) - 1)}>−</button>
-                    <output aria-live="polite">{mix[u] ?? 0}</output>
-                    <button aria-label={`One more ${sizeLabel(u)}`} disabled={total >= MAX_PACKS || (mix[u] ?? 0) >= MAX_PER_SIZE} onClick={() => setCountAt(u, (mix[u] ?? 0) + 1)}>+</button>
-                  </div>
-                </div>
-              );
-            })}
+    <div>
+      {shown.map((u) => (
+        <div className="mixrow" key={u}>
+          <div className="t">{sizeLabel(u)}</div>
+          <div className="stepper end">
+            <button aria-label={`One fewer ${sizeLabel(u)}`} disabled={!mix[u]} onClick={() => setCountAt(u, (mix[u] ?? 0) - 1)}>−</button>
+            <output aria-live="polite">{mix[u] ?? 0}</output>
+            <button aria-label={`One more ${sizeLabel(u)}`} disabled={total >= MAX_PACKS || (mix[u] ?? 0) >= MAX_PER_SIZE} onClick={() => setCountAt(u, (mix[u] ?? 0) + 1)}>+</button>
           </div>
-        )}
-      </div>
-      <div className="rule">
-        <div className="ctl-row"><label className="ctl" htmlFor="packs">Number of packs</label><span className="big-v">{total}</span></div>
-        <input id="packs" type="range" min={1} max={MAX_PACKS} step={1} value={Math.max(1, total)} aria-valuetext={`${total} packs`}
-          onChange={(e) => setTotal(Number(e.target.value))} />
-        <p className="note">More packs come up more often. With one pack the result is mostly luck.</p>
-      </div>
-    </>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -641,110 +538,44 @@ function costParts(counts: PackMix, perPack: Record<number, PackCost>) {
   return t;
 }
 
-/** The community designer's layout for a manager's packs. `fresh` is creation; otherwise it is the Packs tab of a
- *  live manager. */
-function ManagerDesign({ fresh, style, mix, onChange, onReset, view, note, error, side, pin }: {
-  fresh: boolean; style?: PackStyle; mix: PackMix; onChange: (style: PackStyle | undefined, mix: PackMix) => void; onReset: () => void;
-  view?: MixView; note?: string; error?: string; side: ReactNode; pin: ReactNode }) {
-  const [how, setHow] = useState(false);
-  const [numbers, setNumbers] = useState(false);
-  const blocks = usePackBlocks({ mix, view, note });
-  const secHead = (n: string, t: string, desc: string) => (
-    <div className="sec-head"><span className="sec-n">{n}</span><div><h2 className="sec-t">{t}</h2><p className="sec-d">{desc}</p></div></div>
-  );
-  return (
-    <main className="page cols design">
-      <section>
-        {fresh
-          ? <><span className="crumb">Main pool /</span><h1 className="page-t">Design your manager</h1></>
-          : <h2 className="title t2">Packs</h2>}
-        <p className="lead">{fresh
-          ? 'Your own account on the main pool. It builds Shape packs from your ETH and keeps them listed. You own it from the moment it is created; the factory keeps no control and charges no fee.'
-          : 'How many packs of each size the manager keeps listed on the main pool.'}</p>
-        <div className="row" style={{ marginTop: 14, gap: 24 }}>
-          {fresh && <button className="disclose" aria-expanded={how} onClick={() => setHow(!how)}>How a manager works {how ? '▴' : '▾'}</button>}
-          <button className="link quiet" onClick={onReset}>{fresh ? 'Reset to defaults' : 'Reset to saved'}</button>
-        </div>
-        {how && fresh && (
-          <ol className="how">
-            <li>Every draw on the main pool picks one listing. Packs with lower backing come up more often.</li>
-            <li>When a pack is picked, the buyer keeps it or takes its backing in ETH. Either way the manager is paid and lists a pack again.</li>
-            <li>Backing is {(MANAGER_PARAMS.backingRatioBps / 10_000).toFixed(4)}× pack value, so a kept pack repays its Shapes and mint fees.</li>
-            <li>Only you can withdraw. In exit mode you unlist every pack and turn it into ETH.</li>
-          </ol>
-        )}
-        <div className="dsec">
-          {secHead('01', 'Packs', 'Shape packs your manager builds and keeps listed. When one is picked, the manager lists a pack again.')}
-          <div className="sec-body">
-            <PackDesigner style={style} mix={mix} view={view} onChange={onChange} />
-          </div>
-        </div>
-        <div className="mobile-only" style={{ marginTop: 40 }}>{blocks.pay}{blocks.play}{blocks.grid}</div>
-        <div className="dsec">
-          {secHead('02', fresh ? 'Before you create' : 'Before you save', 'Keeper gas is quoted at the manager\'s gas ceiling and Shapes at today\'s mint fee. If the mint fee rises, packs need more ETH and are built in stages.')}
-          <div className="sec-body">
-            {!fresh && <p className="note">Lower counts stop new builds of that size. Packs already listed stay listed.</p>}
-            <p className="note">The operating reserve of {eth(MANAGER_PARAMS.reserve, 5)} ETH stays in the manager to pay keepers.</p>
-            {error && <p className="note error" role="status">{error}</p>}
-            {view && (
-              <div>
-                <button className="disclose" aria-expanded={numbers} onClick={() => setNumbers(!numbers)}>All numbers {numbers ? '▴' : '▾'}</button>
-                {numbers && (
-                  <div className="numbers">
-                    <div className="kv-group">
-                      <span className="label">Main pool</span>
-                      <div className="kv"><span className="k">Draw price</span><span>{eth(view.drawPrice, 5)} ETH</span></div>
-                      <div className="kv"><span className="k">One of your packs picked</span><span>{oneIn(view.any)} · {pctOf(view.any)}</span></div>
-                      {view.sizes.map((u) => <div className="kv" key={u}><span className="k">Each {sizeLabel(u)}</span><span>{oneIn(view.each[u])} · backing {eth(view.backing(u), 5)} ETH</span></div>)}
-                    </div>
-                    <div className="kv-group">
-                      <span className="label">For you</span>
-                      <div className="kv"><span className="k">Backing</span><span>{(MANAGER_PARAMS.backingRatioBps / 10_000).toFixed(4)}× pack value</span></div>
-                      <div className="kv"><span className="k">Operating reserve</span><span>{eth(MANAGER_PARAMS.reserve, 5)} ETH</span></div>
-                      <div className="kv"><span className="k">Factory fee</span><span>None</span></div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </section>
-      <section className="sticky results side">
-        <div className="desktop-only">{blocks.pay}</div>
-        {blocks.play && <div className="desktop-only">{blocks.play}</div>}
-        <div className="desktop-only">{blocks.grid}</div>
-        {side}
-        {pin}
-      </section>
-    </main>
-  );
-}
-
+/** Creation on one screen: an ETH amount, a pack style, one transaction. The amount buys the most packs it pays for
+ *  and the transaction carries exactly their cost, so nothing is left over. */
 function CreateManager({ me, onCreated }: { me?: Address; onCreated: () => void }) {
   const pub = usePublicClient();
   const tx = useTx(() => undefined);
-  const [saved] = useState(loadMixDraft);
-  const [style, setStyleState] = useState<PackStyle | undefined>(saved.mix && saved.style === null ? undefined : saved.style ?? 'small');
-  const [mix, setMixState] = useState<PackMix>(saved.mix && packCount(saved.mix) ? saved.mix : presetMix(saved.style ?? 'small', DEFAULT_PACKS));
-  const keep = (st: PackStyle | undefined, m: PackMix) => {
-    setStyleState(st); setMixState(m);
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ style: st ?? null, mix: m })); } catch { /* storage unavailable */ }
+  // `exact` is a mix set by hand. Without it the mix is the most packs in `base`'s proportions the amount pays for.
+  const [form, setForm] = useState<{ style?: PackStyle; base: PackMix; exact?: PackMix; amount: string }>(() => {
+    const saved = loadDraft();
+    const custom = saved.style === null && saved.mix && packCount(saved.mix) ? saved.mix : undefined;
+    const style = custom ? undefined : saved.style ?? 'small';
+    return { style, base: custom ?? PACK_STYLES[style ?? 'small'], exact: custom && !saved.amount ? custom : undefined, amount: saved.amount ?? '' };
+  });
+  const keep = (next: typeof form) => {
+    setForm(next);
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ style: next.style ?? null, mix: next.exact ?? next.base, amount: next.exact ? '' : next.amount })); } catch { /* storage unavailable */ }
   };
-  const total = packCount(mix);
-  const costs = usePackCosts(sizesOf(mix));
+  const [details, setDetails] = useState(false);
+  const costs = usePackCosts(sizesOf(form.exact ?? form.base));
   const pool = useMainPool();
-  const view = mixView(mix, pool, MANAGER_PARAMS.backingRatioBps);
-  const parts = costs && !costs.error ? costParts(mix, costs.perPack) : undefined;
-  const value = parts && parts.total + MANAGER_PARAMS.reserve;
+  const reserve = MANAGER_PARAMS.reserve;
+  const costOf = (x: PackMix) => (costs && !costs.error ? costParts(x, costs.perPack)?.total : undefined);
+  const budget = parse(form.amount);
+  const mix = form.exact ?? (budget !== undefined && budget > reserve ? fitMix(form.base, budget - reserve, costOf) : undefined);
+  const total = mix ? packCount(mix) : 0;
+  const parts = mix && total && costs && !costs.error ? costParts(mix, costs.perPack) : undefined;
+  const value = parts && parts.total + reserve;
+  const onePack = costOf(scaleMix(form.base, 1));
+  const chance = mix && total ? chanceOf(mix, pool, MANAGER_PARAMS.backingRatioBps) : undefined;
   const wallet = useBalance(me);
-  const disabled = !MANAGER_FACTORY ? 'Manager creation is not open yet'
-    : !total ? 'Choose at least one pack'
+  const reason = !MANAGER_FACTORY ? 'Manager creation is not open yet'
     : costs?.error ? 'Current costs are unavailable'
-    : value === undefined ? 'Reading current costs'
+    : !costs ? READING
+    : form.exact && !total ? 'Choose at least one pack'
+    : !form.exact && budget === undefined ? 'Enter an amount'
+    : !mix || value === undefined ? (onePack === undefined ? READING : `One pack takes ${eth(onePack + reserve, 5)} ETH`)
     : wallet !== undefined && value > wallet ? `Your wallet has ${eth(wallet, 5)} ETH` : undefined;
   const run = async () => {
-    if (!pub || !me || !value || disabled || !MANAGER_FACTORY) return;
+    if (!pub || !me || !mix || !value || reason || !MANAGER_FACTORY) return;
     const { design, mask } = encodeMix(mix);
     // Accept the live Shapes mint fee: a stale accepted fee would leave the new manager unable to build.
     const liveFee = await pub.readContract({ address: SHAPES, abi: shapesAbi, functionName: 'mintFee' }) as bigint;
@@ -768,38 +599,51 @@ function CreateManager({ me, onCreated }: { me?: Address; onCreated: () => void 
     }]]);
     if (ok) onCreated();
   };
-  const pinPrice = <span className="pin-price">{value !== undefined ? <><b>{eth(value, 5)}</b> ETH</> : '–'}</span>;
   return (
-    <ManagerDesign fresh style={style} mix={mix} onChange={keep} onReset={() => keep('small', presetMix('small', DEFAULT_PACKS))}
-      view={view} note="Projected. Packs aren't listed until the manager is created." error={costs?.error}
-      side={(
-        <div className="cost">
-          <div className="sum"><span>To create the manager</span><span><b>{value === undefined ? '–' : eth(value, 5)}</b><span className="u13">ETH</span></span></div>
-          {parts && <>
-            <div className="sub"><span>Pack Shapes</span><span>{eth(parts.principal, 5)}</span></div>
-            <div className="sub"><span>Pack backing</span><span>{eth(parts.backing, 5)}</span></div>
-            <div className="sub"><span>Shapes mint fees</span><span>{eth(parts.mint, 5)}</span></div>
-            <div className="sub"><span>Keeper pay to build and list</span><span>{eth(value! - parts.principal - parts.backing - parts.mint - MANAGER_PARAMS.reserve, 5)}</span></div>
-            <div className="sub"><span>Operating reserve</span><span>{eth(MANAGER_PARAMS.reserve, 5)}</span></div>
-          </>}
-          <div className="row2"><span className="k">Factory fee</span><span>None</span></div>
-        </div>
+    <main className="page mgr">
+      <div>
+        <span className="crumb">Main pool /</span>
+        <h1 className="title t2">Create a manager</h1>
+        <p className="lead">Your ETH becomes Shape packs listed on FWA's main pool. Only you can withdraw.</p>
+      </div>
+      {/* A mix set by hand shows what it costs; typing an amount returns to fitting packs to it. */}
+      <Amount label="Amount" value={form.exact ? (value !== undefined ? formatEther(value) : '') : form.amount} unit="ETH"
+        onChange={(s) => keep({ ...form, exact: undefined, amount: s })} />
+      <div className="tiles three" role="group" aria-label="Pack style">
+        {PACK_STYLE_TILES.map((g) => (
+          <button key={g.key} aria-pressed={form.style === g.key}
+            onClick={() => keep({ style: g.key, base: PACK_STYLES[g.key], exact: undefined, amount: form.exact && value !== undefined ? formatEther(value) : form.amount })}>
+            <span className="t">{g.label}</span><span className="s">{g.hint}</span>
+          </button>
+        ))}
+      </div>
+      {mix && total > 0 && (
+        <p className="sum"><b>{total} pack{total === 1 ? '' : 's'}</b>{sizesOf(mix).length > 1 && ` (${mixText(mix)})`}{chance ? ` · ${oneIn(chance)} draws` : ''}</p>
       )}
-      pin={<>
-        <div className="pin">
-          {disabled && me && <p className="note" style={{ marginBottom: 12 }}>{disabled}</p>}
-          <div className="pin-bar">
-            {pinPrice}
-            {!me ? <Connect className="btn lg" label="Connect wallet to create this manager" />
-              : <button className="btn lg" disabled={!!tx.busy || !!disabled} onClick={run}>{tx.busy ? `${tx.busy}…` : `Create manager · ${value === undefined ? '–' : eth(value, 5)} ETH`}</button>}
-          </div>
-          <TxHelper tx={tx} />
-        </div>
-        {me && <div className="wsteps">
-          <span className="lbl">1 wallet confirmation</span>
-          <ol><li><span className="n">1</span><span>Create the manager and deposit {value === undefined ? '–' : eth(value, 5)} ETH</span></li></ol>
-        </div>}
-      </>} />
+      <div>
+        <button className="disclose" aria-expanded={details} onClick={() => setDetails(!details)}>Details {details ? '▴' : '▾'}</button>
+        {details && <>
+          {parts && value !== undefined && (
+            <div className="cost" style={{ marginTop: 14 }}>
+              <div className="sum"><span>To create the manager</span><span><b>{eth(value, 5)}</b> ETH</span></div>
+              <div className="sub"><span>Pack Shapes</span><span>{eth(parts.principal, 5)}</span></div>
+              <div className="sub"><span>Pack backing</span><span>{eth(parts.backing, 5)}</span></div>
+              <div className="sub"><span>Shapes mint fees</span><span>{eth(parts.mint, 5)}</span></div>
+              <div className="sub"><span>Keeper pay to build and list</span><span>{eth(parts.total - parts.principal - parts.backing - parts.mint, 5)}</span></div>
+              <div className="sub"><span>Operating reserve</span><span>{eth(reserve, 5)}</span></div>
+            </div>
+          )}
+          <p className="note" style={{ margin: '18px 0 6px' }}>Exact pack counts. Any size can be zero.</p>
+          <HandCounts mix={mix ?? {}} onChange={(next) => keep({ style: undefined, base: packCount(next) ? next : form.base, exact: next, amount: '' })} />
+        </>}
+      </div>
+      <div>
+        {reason && reason !== 'Enter an amount' && <p className={`note${reason === READING ? '' : ' error'}`} role="status" style={{ marginBottom: 12 }}>{reason}</p>}
+        {!me ? <Connect className="btn lg" label="Connect wallet to create this manager" />
+          : <button className="btn lg" disabled={!!tx.busy || !!reason} onClick={run}>{tx.busy ? `${tx.busy}…` : value !== undefined ? `Create and list · ${eth(value, 5)} ETH` : 'Create and list'}</button>}
+        <TxHelper tx={tx}>A keeper lists your packs within a few minutes.</TxHelper>
+      </div>
+    </main>
   );
 }
 
@@ -816,49 +660,40 @@ function useBalance(me?: Address) {
   return bal && bal.me === me ? bal.wei : undefined;
 }
 
-type ManagerTab = 'overview' | 'packs' | 'settings';
-const MANAGER_TABS: [ManagerTab, string][] = [['overview', 'Overview'], ['packs', 'Packs'], ['settings', 'Settings']];
-
-/** A live manager, laid out as a community pool: header, tabs, status, then the tab. */
+/** A live manager on one screen: what it holds, adding and withdrawing, and everything else under Advanced. */
 function ManagerPage({ manager, v, me, count, index, setIndex }: { manager: Address; v?: Vault; me: Address; count: number; index: number; setIndex: (i: number) => void }) {
   const { data: m, error, refresh } = useManager(manager);
   const tx = useTx(refresh);
-  const [tab, setTab] = useState<ManagerTab>('overview');
+  const [advanced, setAdvanced] = useState(false);
   if (!m) return <p className={`txline${error ? ' bad' : ''}`}>{error ?? 'Loading your manager…'}</p>;
   const cost = v && m.edge[2] ? packCost(m.edge[1], v.deployCharge) : undefined;
   const owner = m.owner.toLowerCase() === me.toLowerCase();
   return (
     <div className="pp">
-      <div className="poolhead">
-        <div className="ph-row">
-          <div className="ph-id">
-            <span className="crumb">Main pool /</span>
-            <h1 className="ph-name">Your manager</h1>
-            <div className="ph-meta">
-              <span className="mono">{manager}</span>
-              <button className="link quiet" onClick={() => navigator.clipboard?.writeText(manager)}>Copy address</button>
-              {etherscan(manager) && <a href={etherscan(manager)} target="_blank" rel="noreferrer">Manager on Etherscan ↗</a>}
-              {count > 1 && (
-                <select className="select" value={index} aria-label="Manager" onChange={(e) => setIndex(Number(e.target.value))}>
-                  {Array.from({ length: count }, (_, i) => <option key={i} value={i}>Manager {i + 1} of {count}</option>)}
-                </select>
-              )}
-            </div>
-          </div>
-        </div>
-        <nav className="tabs" aria-label="Sections">
-          {MANAGER_TABS.map(([t, label]) => <button key={t} aria-current={tab === t ? 'page' : undefined} onClick={() => setTab(t)}>{label}</button>)}
-        </nav>
-      </div>
-      <ManagerStatus m={m} cost={cost} />
       <TxLine tx={tx} />
-      {tab === 'overview' && <ManagerSetup m={m} manager={manager} owner={owner} tx={tx} setTab={setTab} />}
       {error && <p className="txline bad">{error}</p>}
       {!owner && <p className="txline">You are not the manager's owner. Changes need the owner's wallet.</p>}
-      {tab === 'overview' && <ManagerOverview m={m} manager={manager} me={me} owner={owner} tx={tx} setTab={setTab} />}
-      {tab === 'packs' && (owner ? <EditPacks m={m} manager={manager} tx={tx} onDone={() => setTab('overview')} />
-        : <main className="page"><p className="lead">Only the owner can change packs.</p></main>)}
-      {tab === 'settings' && <ManagerSettings m={m} manager={manager} me={me} owner={owner} tx={tx} />}
+      <main className="page mgr">
+        <div>
+          <span className="crumb">Main pool /</span>
+          <h1 className="ph-name">Your manager</h1>
+          <div className="ph-meta">
+            <span className="mono" title={manager}>{short(manager)}</span>
+            <button className="link quiet" onClick={() => navigator.clipboard?.writeText(manager)}>Copy address</button>
+            {etherscan(manager) && <a href={etherscan(manager)} target="_blank" rel="noreferrer">Etherscan ↗</a>}
+            {count > 1 && (
+              <select className="select" value={index} aria-label="Manager" onChange={(e) => setIndex(Number(e.target.value))}>
+                {Array.from({ length: count }, (_, i) => <option key={i} value={i}>Manager {i + 1} of {count}</option>)}
+              </select>
+            )}
+          </div>
+        </div>
+        <ManagerCard m={m} manager={manager} me={me} owner={owner} tx={tx} cost={cost} />
+        <div>
+          <button className="disclose" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>Advanced {advanced ? '▴' : '▾'}</button>
+          {advanced && <ManagerAdvanced m={m} manager={manager} me={me} owner={owner} tx={tx} />}
+        </div>
+      </main>
     </div>
   );
 }
@@ -866,24 +701,18 @@ function ManagerPage({ manager, v, me, count, index, setIndex }: { manager: Addr
 type LiveManager = NonNullable<ReturnType<typeof useManager>['data']>;
 type ManagerTx = ReturnType<typeof useTx>;
 
-/** Each listed position's units and backing, by size. */
-const listedBySize = (m: LiveManager) => {
-  const by: Record<number, bigint[]> = {};
-  for (const p of m.book.active) (by[Number(p.value / 10n ** 16n)] ??= []).push(p.backing);
-  return by;
-};
-
 /** The owner's target against what the manager holds: packs still to build and the ETH short of building them
- *  with the reserve, quoted at the manager's own parameters. */
+ *  with the reserve, quoted at the manager's own parameters. `perPack` is that quote, undefined until read. */
 function useTargetFunding(m: LiveManager) {
   const target = decodeMix(m.design);
   const costs = usePackCosts(sizesOf(target), m.params, String(m.mintFee));
+  const perPack = costs && !costs.error ? costs.perPack : undefined;
   // With new builds off nothing is built, so nothing is missing or short.
   const toBuild: PackMix = Object.fromEntries(sizesOf(target).map((u) => [u, buildsOff(m.params) ? 0 : Math.max(0, target[u] - (m.held[u] ?? 0))]));
-  const build = costs && !costs.error ? costParts(toBuild, costs.perPack)?.total : undefined;
+  const build = perPack ? costParts(toBuild, perPack)?.total : undefined;
   const needed = build === undefined ? undefined : build + m.params.reserve;
   const short = needed !== undefined && needed > m.balance ? needed - m.balance : 0n;
-  return { target, toBuild, missing: sizesOf(toBuild).reduce((t, u) => t + toBuild[u], 0), needed, short };
+  return { target, perPack, missing: sizesOf(toBuild).reduce((t, u) => t + toBuild[u], 0), needed, short };
 }
 
 /** The owner's own build run: relist returned packs first (a build may not spend their booked backing), then
@@ -962,245 +791,217 @@ function useUnsettledDraws(manager: Address | undefined) {
 const MAX_BUILD_BATCH = 4;  // VaultLib.MAX_BUILD_BATCH
 const MAX_LIST_BATCH = 8;   // VaultLib.MAX_LIST_BATCH
 
-/** After creation, until the target is first fully listed and before any pick: what happens next, as the community
- *  pool's setup panel. Keepers build; the app does not, since build backings follow keeper-side proposal rules. */
-function ManagerSetup({ m, manager, owner, tx, setTab }: { m: LiveManager; manager: Address; owner: boolean; tx: ManagerTx; setTab: (t: ManagerTab) => void }) {
+/** The manager's card: value, listing progress, where the ETH is, Add and Withdraw, and whether new packs are
+ *  built. A line appears above the numbers only when something needs the owner. */
+function ManagerCard({ m, manager, me, owner, tx, cost }: { m: LiveManager; manager: Address; me: Address; owner: boolean; tx: ManagerTx; cost?: bigint }) {
   const pub = usePublicClient();
-  const [created, setCreated] = useState<{ hash: `0x${string}`; at: number }>();  // at: block time, seconds
-  const { target, short: short_ } = useTargetFunding(m);
-  const total = packCount(target);
-  const listed = m.book.listed;
-  const show = !m.exiting && !buildsOff(m.params) && total > 0 && listed < total && m.keeps === 0 && m.bids === 0;
-  const own = useOwnerBuild(m, manager, tx);
-  useEffect(() => {
-    if (!show || !pub || !MANAGER_FACTORY) return;
-    let live = true;
-    Promise.all([
-      pub.getLogs({ address: MANAGER_FACTORY, event: MANAGER_CREATED, args: { manager }, fromBlock: m.deploymentBlock, toBlock: m.deploymentBlock }),
-      pub.getBlock({ blockNumber: m.deploymentBlock }),
-    ]).then(([logs, block]) => live && logs[0] && setCreated({ hash: logs[0].transactionHash!, at: Number(block.timestamp) })).catch(() => undefined);
-    return () => { live = false; };
-  }, [pub, manager, m.deploymentBlock, show]);
-  if (!show) return null;
-  const minutes = created ? Math.max(0, Math.floor((m.chainTime - created.at) / 60)) : undefined;
-  const gasHigh = m.baseFee > m.params.gasCeiling;
-  const stalled = short_ > 0n;
-  const waiting = m.listingPaused ? 'Listing is paused in Settings.'
-    : !m.edge[2] ? "FWA's terms don't allow new packs right now. The keeper builds them once they do."
-      : gasHigh ? `Gas is ${(Number(m.baseFee) / 1e9).toFixed(2)} gwei, above your ${(Number(m.params.gasCeiling) / 1e9).toFixed(2)} gwei ceiling. Keepers resume when gas falls, or build now yourself and pay the gas.`
-        : undefined;
-  const working = !stalled && !waiting;
-  const url = created && chain.id === 1 ? `https://etherscan.io/tx/${created.hash}` : undefined;
-  const deposit = () => tx.send(`Add ${eth(short_, 5)} ETH`, [() => tx.transfer(manager, short_)]);
-  return <section className="setup">
-    <div>
-      <div className="ph">
-        <h2 className="page-t">Your manager is created</h2>
-        <span className={`cnt${stalled ? ' error' : ''}`}>{stalled ? 'Stopped at step 2' : 'Step 2 of 3'}</span>
-      </div>
-      <p className="pd">It holds your {eth(m.balance, 5)} ETH. Next, a keeper mints Shapes into your packs and lists them on FWA's main pool. Draws can pick your packs once they're listed.</p>
-      <div className={`pbar${stalled ? ' bad' : working ? ' active' : ''}`}><i style={{ width: `${Math.round(((1 + listed / total) / 3) * 100)}%` }} /></div>
-      <ol className="psteps setup-steps">
-        <li className="ps pend done"><span className="mk">✓</span><span className="lb">Manager created</span>
-          <span className="pst">Block {m.deploymentBlock.toLocaleString()}{created && <> · {url ? <a href={url} target="_blank" rel="noreferrer">{short(created.hash)} ↗</a> : short(created.hash)}</>}</span></li>
-        <li className={`ps pend ${stalled ? 'failed' : 'submitted'}`}>
-          <span className="mk">{stalled ? '✕' : '●'}</span>
-          <div>
-            <span className="lb">Building and listing your packs</span>
-            <div className={`pbar sm${working ? ' active' : ''}`}><i style={{ width: `${Math.round((listed / total) * 100)}%` }} /></div>
-            {stalled
-              ? <><span className="sb error">Needs {eth(short_, 5)} ETH more to build every pack in your target.</span>
-                {owner && <button className="btn" style={{ marginTop: 10 }} disabled={!!tx.busy} onClick={deposit}>{tx.busy ? 'Sending…' : `Add ${eth(short_, 5)} ETH`}</button>}</>
-              : <span className="sb">{waiting ?? <>A keeper builds and lists them, paid from the ETH you deposited, or you can build them now yourself. A new manager's first run catches up on recent FWA history, so a keeper usually takes a few minutes.{minutes !== undefined && minutes >= 30 && ' Taking longer than usual. Your ETH stays in the manager and you can withdraw it any time.'}</>}</span>}
-          </div>
-          <span className="pst">{listed} of {total}</span>
-        </li>
-        <li className="ps pend next"><span className="mk">○</span><span className="lb">Listed on FWA</span><span className="pst">Automatic, once built</span></li>
-      </ol>
-    </div>
-    <div className="setup-side">
-      <span className="lbl">WHILE YOU WAIT</span>
-      {owner && own && !stalled && <>
-        <button className={`btn${own.busy ? ' busy' : ''}`} disabled={own.busy || own.blocked} onClick={own.run}>{own.busy ? `${tx.busy}…` : own.label}</button>
-        <p className="note" aria-live="polite">{own.note}</p>
-      </>}
-      {minutes !== undefined && <p className="note">Created {minutes < 1 ? 'just now' : `${minutes} minute${minutes === 1 ? '' : 's'} ago`}.</p>}
-      <div className="setup-links">
-        <button className="link quiet" onClick={() => setTab('packs')}><span>Change your packs</span><span>Packs →</span></button>
-        <button className="link quiet" onClick={() => setTab('settings')}><span>Pause or exit</span><span>Settings →</span></button>
-      </div>
-    </div>
-  </section>;
-}
-
-/** The status line, with the target's funding once it is quoted. */
-function ManagerStatus({ m, cost }: { m: LiveManager; cost?: bigint }) {
-  const f = useTargetFunding(m);
-  const st = managerStatus(m, cost, f.needed === undefined ? undefined : { missing: f.missing, short: f.short });
-  return <div className="status" role="status"><span><b>{st.head}</b> {st.body}</span></div>;
-}
-
-function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager; manager: Address; me: Address; owner: boolean; tx: ManagerTx; setTab: (t: ManagerTab) => void }) {
-  const [mode, setMode] = useState<'deposit' | 'claim'>();
+  const [mode, setMode] = useState<'add' | 'withdraw' | 'exit'>();
   const [amount, setAmount] = useState('');
-  const { target, toBuild, needed, short: short_, missing: missingPacks } = useTargetFunding(m);
+  const f = useTargetFunding(m);
   const own = useOwnerBuild(m, manager, tx);
-  const listed = listedBySize(m);
-  const sizes = [...new Set([...sizesOf(target), ...Object.keys(listed).map(Number)])].sort((a, b) => a - b);
-  const chance = (b: bigint) => shareOf(weightOf(b), m.pool.totalWeight);
-  const items: InvItem[] = [...sizes].sort((a, b) => (listed[b]?.length ?? 0) - (listed[a]?.length ?? 0) || a - b).flatMap((u) => (listed[u] ?? []).map((b, j) => ({
-    key: `${u}-${j}`, label: sizeLabel(u), nft: false, value: b, price: b, p: chance(b), mult: Number(b) / Number(m.pool.drawPrice), style: shadeOf(u, sizes),
-  })));
-  const missing = sizesOf(toBuild).flatMap((u) => Array.from({ length: Math.max(0, target[u] - (listed[u]?.length ?? 0)) }, (_, j) => ({ key: `${u}-${j}`, label: sizeLabel(u) })));
-  const any = items.reduce((t, x) => t + x.p, 0);
-  const deposit = (wei: bigint) => tx.send(`Add ${eth(wei, 5)} ETH`, [() => tx.transfer(manager, wei)]);
+  const st = managerStatus(m, cost, f.needed === undefined ? undefined : { missing: f.missing, short: f.short });
+  const shortBy = (st as { short?: bigint }).short ?? 0n;
+  const busy = !!tx.busy;
+  const M = { address: manager, abi: packManagerAbi } as const;
+  const configuration = () => pub!.readContract({ ...M, functionName: 'configurationHash' });
+  const total = packCount(f.target);
+  const any = m.book.active.reduce((t, p) => t + shareOf(weightOf(p.backing), m.pool.totalWeight), 0);
+  // ETH above what the target's unbuilt packs and the keeper reserve need; all of it while exiting.
+  const spare = f.needed !== undefined && m.balance > f.needed ? m.balance - f.needed : f.needed === undefined || m.exiting ? m.balance : 0n;
   const value = parse(amount);
-  const start = (k: 'deposit' | 'claim') => { setMode(mode === k ? undefined : k); setAmount(''); };
-  const signedEth = (w: bigint) => `${w < 0n ? '−' : ''}${eth(w < 0n ? -w : w, 5)}`;
+  // Withdraw opens prefilled with the spare, to five decimals rounded down so it never exceeds it.
+  const open = (k: 'add' | 'withdraw' | 'exit') => { setAmount(k === 'withdraw' && mode !== k ? formatEther((spare / 10n ** 13n) * 10n ** 13n) : ''); setMode(mode === k ? undefined : k); };
+
+  // Add ETH buys more packs in the target's proportions: the counts go up by what the amount pays for, then exactly
+  // that cost is sent. A manager with no counts set takes a plain deposit.
+  const room = MAX_PACKS - total;
+  const costOf = (x: PackMix) => (f.perPack ? costParts(x, f.perPack)?.total : undefined);
+  const extra = mode === 'add' && total > 0 && value !== undefined ? fitMix(f.target, value, costOf, room) : undefined;
+  const extraCost = extra && costOf(extra);
+  const onePack = total > 0 ? costOf(scaleMix(f.target, 1)) : undefined;
+  const addReason = total === 0 ? undefined
+    : room <= 0 ? `${MAX_PACKS} packs is the most`
+    : !f.perPack ? READING
+    : value !== undefined && !extra && onePack !== undefined ? `One more pack takes ${eth(onePack, 5)} ETH` : undefined;
+  const add = async () => {
+    const ok = total === 0
+      ? value !== undefined && await tx.send(`Add ${amount} ETH`, [() => tx.transfer(manager, value)])
+      : extra && extraCost !== undefined && await tx.send('Add ETH', [
+        ['Raise pack counts', () => tx.write({ ...M, functionName: 'setDesign', args: [encodeMix(addMix(f.target, extra)).design] })],
+        [`Add ${eth(extraCost, 5)} ETH`, () => tx.transfer(manager, extraCost)],
+      ]);
+    if (ok) setMode(undefined);
+  };
+  const withdraw = () => value !== undefined && tx.send('Withdraw', [() => tx.write({ ...M, functionName: 'withdraw', args: [me, value] })]).then((ok) => ok && setMode(undefined));
+  const collect = () => tx.send(`Collect ${eth(m.book.fees, 5)} ETH`, collectCalls(m.book).map((ids) => () => tx.write({ ...M, functionName: 'harvest', args: [ids, 0n] })));
+
+  // Withdraw everything walks the exit in order. Each step reads the chain when its turn comes and skips itself when
+  // there is nothing left for it, so running it again continues where the last run stopped. Unlist and liquidate move
+  // at most 16 packs a transaction. The crowned listing inside its 12 h window and picked packs stay until later.
+  const left = m.book.listed + m.book.idle;
+  const unlistRuns = Math.ceil(m.book.listed / 16), redeemRuns = Math.ceil(left / 16);
+  const exitMost = (m.exiting ? 0 : 1) + unlistRuns + redeemRuns + 2;
+  // An exit with nothing left in the manager: no pack, no ETH, no fees.
+  const emptied = m.exiting && left + m.book.bought === 0 && m.balance === 0n && m.book.fees === 0n;
+  const crownTime = m.exit.crownedUntil ? new Date(Number(m.exit.crownedUntil) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const withdrawAll = () => tx.send('Withdraw everything', [
+    ['Start exit', async () => (await pub!.readContract({ ...M, functionName: 'windingDown' })) ? undefined
+      : tx.write({ ...M, functionName: 'setExiting', args: [true] })],
+    ...Array.from({ length: unlistRuns }, (): TransactionStep => ['Unlist packs', async () => {
+      const ids = (await readManager(pub!, manager)).exit.ids;
+      return ids.length ? tx.write({ ...M, functionName: 'unlist', args: [ids, 0n, await configuration()] } as never) : undefined;
+    }]),
+    ...Array.from({ length: redeemRuns }, (): TransactionStep => ['Turn packs into ETH', async () =>
+      (await pub!.readContract({ ...M, functionName: 'idlePackCount' })) > 0n
+        ? tx.write({ ...M, functionName: 'liquidate', args: [16n, 0n, await configuration()] } as never) : undefined]),
+    ['Collect fees', async () => {
+      const book = (await readManager(pub!, manager)).book;
+      return book.fees > 0n ? tx.write({ ...M, functionName: 'harvest', args: [collectCalls(book)[0], 0n] }) : undefined;
+    }],
+    ['Withdraw ETH', async () => {
+      const all = await pub!.getBalance({ address: manager });
+      return all > 0n ? tx.write({ ...M, functionName: 'withdraw', args: [me, all] }) : undefined;
+    }],
+  ]);
+
+  const off = buildsOff(m.params);
+  const plural = (n: number) => (n === 1 ? '' : 's');
   return (
-    <main className="page cols ov">
-      <section>
-        <div className="blk">
-          <h2 className="h">Value</h2>
-          <div style={{ marginTop: 12 }}><span className="fig56">{eth(m.book.nav, 5)}</span><span className="u13">ETH</span></div>
-          <p className="desc">ETH in the manager and in the packs it lists. Only you can withdraw; the factory that created it has no access.</p>
-        </div>
-
-        <div className="blk">
-          <div className="blk-head"><h2 className="h">Packs</h2>{owner && <span>{own && <button className="link" disabled={own.busy || own.blocked} title={own.note} onClick={own.run} style={{ marginRight: 16 }}>{own.busy ? `${tx.busy}…` : own.label}</button>}<button className="link" onClick={() => setTab('packs')}>Change packs</button></span>}</div>
-          <p className="desc">Your target mix against what's listed on FWA now. Each draw picks one listing; packs with lower backing come up more often.</p>
-          {owner && own?.blocked && <p className="note" aria-live="polite">{own.note}</p>}
-          {items.length || missing.length ? <InventoryGrid items={items} missing={missing} /> : <p className="foot">No packs are listed on FWA right now.</p>}
-          <div className="ptab" role="table" aria-label="Packs">
-            <div className="tr th" role="row"><span>Pack</span><span>Listed</span><span>Chance per draw</span></div>
-            {sizes.map((u) => (
-              <div className="tr" role="row" key={u}>
-                <span><span className={`sw${listed[u]?.length ? '' : ' miss'}`} style={listed[u]?.length ? shadeOf(u, sizes) : undefined} />{sizeLabel(u)}</span>
-                <span className={(listed[u]?.length ?? 0) < (target[u] ?? 0) ? 'error' : undefined}>{listed[u]?.length ?? 0} of {target[u] ?? 0}</span>
-                <span>{listed[u]?.length ? oneIn(chance(listed[u][0])) : <span className="off">Not listed</span>}</span>
-              </div>
-            ))}
-            {m.book.bought > 0 && <div className="tr" role="row"><span>{m.book.bought} bought · waiting on keep or bid</span><span /><span /></div>}
-            {m.book.idle > 0 && <div className="tr" role="row"><span>{m.book.idle} idle · not listed</span><span /><span /></div>}
-            {items.length > 0 && <div className="tr sum" role="row"><span>One of your packs picked</span><span /><span>{oneIn(any)}</span></div>}
-          </div>
-          {items.length > 0 && <p className="foot">At the main pool's current listings and its {eth(m.pool.drawPrice, 5)} ETH draw price.</p>}
-        </div>
-
-        <div className="blk">
-          <h2 className="h">Lifetime results</h2>
-          <p className="desc">What happened to picked packs, and what the manager paid, since it was created.</p>
-          <div className="kvs">
-            <div className="kv"><span className="k">Kept by buyers, then rebuilt</span><span>{m.keeps}</span></div>
-            <div className="kv"><span className="k">Bid back, then relisted</span><span>{m.bids}</span></div>
-            <div className="kv"><span className="k">Draw fees earned</span><span>{eth(m.feesEarned, 5)} ETH</span></div>
-            <div className="kv"><span className="k">Paid to keepers</span><span>{signedEth(-m.keeperPay)} ETH</span></div>
-            <div className="kv"><span className="k">FWA token rewards burned, not paid out</span><span>{eth(m.tokensBurned, 2)} FWA</span></div>
-          </div>
-          <p className="foot">Through block {m.blockNumber.toLocaleString()}. Leaves out deposits and withdrawals.</p>
-        </div>
-      </section>
-
-      <section className="sticky">
-        <div className="blk" id="operating-eth">
-          <div className="blk-head">
-            <h2 className="h">Operating ETH</h2>
-            {needed === undefined ? <span className="tag">–</span> : short_ > 0n ? <span className="tag bad">{eth(short_, 5)} ETH short</span> : <span className="tag">Funded</span>}
-          </div>
-          <p className="desc">ETH the manager uses to build the packs in your target and to pay keepers. It keeps a {eth(m.params.reserve, 5)} ETH reserve.</p>
-          {needed !== undefined && <>
-            <div className="bar" aria-hidden>
-              <i style={{ width: `${needed > 0n && m.balance < needed ? Number(m.balance * 10_000n / needed) / 100 : 100}%` }} />
-              {short_ > 0n && <b style={{ width: `${Number(short_ * 10_000n / needed) / 100}%` }} />}
-            </div>
-            <div className="bar-l"><span><b>{eth(m.balance, 5)}</b> ETH in the manager</span><span><b>{eth(needed, 5)}</b> ETH needed</span></div>
-          </>}
-          {short_ > 0n && <>
-            <p className="warn">{`That's why ${missingPacks === 1 ? "one pack isn't" : `${missingPacks} packs aren't`} built yet. Add the difference to build ${missingPacks === 1 ? 'it' : 'them'}, or lower the counts.`}</p>
-            {owner && <div className="acts">
-              <button className="btn" disabled={!!tx.busy} onClick={() => deposit(short_)}>Add {eth(short_, 5)} ETH</button>
-              <button className="link" onClick={() => setTab('packs')}>Change packs</button>
-              <button className="link" onClick={() => start('deposit')}>Other amount</button>
-            </div>}
-          </>}
-          {needed !== undefined && short_ === 0n && <>
-            <p className="foot">{eth(m.balance - needed, 5)} ETH spare, included in Withdraw.</p>
-            {owner && <div className="acts"><button className={mode === 'deposit' ? 'btn' : 'btn sec'} onClick={() => start('deposit')}>Add ETH</button></div>}
-          </>}
-          {owner && mode === 'deposit' && (
+    <>
+      <div><span className="fig56">{eth(m.book.nav, 5)}</span><span className="u13">ETH</span></div>
+      <div>
+        <div className="pbar"><i style={{ width: `${total ? Math.min(100, Math.round((m.book.listed / total) * 100)) : 0}%` }} /></div>
+        <p className="sum">
+          <b>{total ? `${m.book.listed} of ${total} listed` : `${m.book.listed} listed`}</b>
+          {m.book.bought > 0 && ` · ${m.book.bought} picked`}
+          {m.book.idle > 0 && ` · ${m.book.idle} unlisted`}
+          {any > 0 && ` · ${oneIn(any)} draws`}
+          {owner && own && shortBy === 0n && <> · <button className="link" disabled={own.busy || own.blocked} title={own.note} onClick={own.run}>{own.busy ? `${tx.busy}…` : own.label}</button></>}
+        </p>
+        {owner && own?.blocked && <p className="note" aria-live="polite">{own.note}</p>}
+      </div>
+      {st.head !== 'Listing.' && (
+        <div>
+          <p className={shortBy > 0n ? 'warn' : 'desc'} role="status">{emptied ? <><b>Withdrawn.</b> Leave exit under Advanced to list again.</> : <><b>{st.head}</b> {st.body}</>}</p>
+          {owner && !emptied && (shortBy > 0n || m.exiting || m.listingPaused || m.mintFee > m.params.acceptedMintFee) && (
             <div className="acts">
-              <div className="field" style={{ width: 180 }}><input aria-label="Deposit amount" className="big" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" /><span className="u">ETH</span></div>
-              <button className="btn" disabled={!!tx.busy || !value} onClick={() => value && deposit(value).then((ok) => ok && setMode(undefined))}>Deposit {amount || '0'} ETH</button>
+              {!m.exiting && m.listingPaused && <button className="btn" disabled={busy} onClick={() => tx.send('Resume listings', [() => tx.write({ ...M, functionName: 'setListingPaused', args: [false] })])}>Resume listing</button>}
+              {shortBy > 0n && <button className="btn" disabled={busy} onClick={() => tx.send(`Add ${eth(shortBy, 5)} ETH`, [() => tx.transfer(manager, shortBy)])}>Add {eth(shortBy, 5)} ETH</button>}
+              {!m.exiting && m.mintFee > m.params.acceptedMintFee && (
+                <button className="btn" disabled={busy} onClick={() => tx.send('Accept mint fee', [async () => tx.write({ ...M, functionName: 'acceptMintFee', args: [m.mintFee, await configuration()] } as never)])}>Accept {eth(m.mintFee, 6)} ETH a Shape</button>
+              )}
+              {m.exiting && mode !== 'exit' && <button className="btn" disabled={busy} onClick={() => open('exit')}>Continue withdrawing</button>}
             </div>
           )}
         </div>
-
-        <div className="blk">
-          <h2 className="h">Withdraw ETH</h2>
-          <div className="kvs">
-            <div className="kv"><span className="k">Not in packs</span><span>{eth(m.balance, 5)} ETH</span></div>
-            <div className="kv"><span className="k">In listed packs</span><span>{eth(m.book.inListed, 5)} ETH</span></div>
-            <div className="kv sum"><span className="k">Total available to withdraw</span><span>{eth(m.balance, 5)} ETH</span></div>
-            {needed !== undefined && m.balance > 0n && <>
-              <div className="kv"><span className="k">Set aside for your packs and reserve</span><span>{eth(m.balance < needed ? m.balance : needed, 5)} ETH</span></div>
-              <div className="kv"><span className="k">Spare</span><span>{eth(m.balance > needed ? m.balance - needed : 0n, 5)} ETH</span></div>
-            </>}
-          </div>
-          {needed !== undefined && m.balance > needed && <p className="foot">Withdrawing more than the spare leaves the manager short of its packs and keeper reserve.</p>}
-          {owner && <div className="acts">
-            {(() => {
-              // The main button takes the spare; everything set aside for packs and the keeper reserve needs Other amount.
-              const spare = needed !== undefined && m.balance > needed ? m.balance - needed : needed === undefined || m.exiting ? m.balance : 0n;
-              return <button className="btn" disabled={!!tx.busy || spare === 0n} onClick={() => tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, spare] })])}>Withdraw {eth(spare, 5)} ETH</button>;
-            })()}
-            <button className="link" disabled={m.balance === 0n} onClick={() => start('claim')}>Other amount</button>
-          </div>}
-          {owner && mode === 'claim' && (
-            <div className="acts">
-              <div className="field" style={{ width: 180 }}><input aria-label="Withdraw amount" className="big" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" /><span className="u">ETH</span></div>
-              <button className="btn" disabled={!!tx.busy || !value || value > m.balance} onClick={() => value && tx.send('Withdraw', [() => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdraw', args: [me, value] })]).then((ok) => ok && setMode(undefined))}>Withdraw {amount || '0'} ETH</button>
-            </div>
-          )}
-          {m.book.fees > 0n && <div className="kvs" style={{ marginTop: 16 }}>
-            <div className="kv"><span className="k">Draw fees at FWA, not yet collected</span><span>{eth(m.book.fees, 5)} ETH</span></div>
-          </div>}
-          {owner && m.book.fees > 0n && <div className="acts">
-            <button className="btn sec" disabled={!!tx.busy} onClick={() => tx.send(`Collect ${eth(m.book.fees, 5)} ETH`, collectCalls(m.book).map((ids) => () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'harvest', args: [ids, 0n] })))}>Collect {eth(m.book.fees, 5)} ETH</button>
-          </div>}
-          <p className="foot">ETH in listed packs comes back when they are picked, or through exit mode in Settings.{m.book.fees > 0n ? ' Collected fees join the ETH you can withdraw.' : ''}</p>
+      )}
+      <div className="kvs">
+        <div className="kv"><span className="k">In packs</span><span>{eth(m.book.nav - m.balance - m.book.fees, 5)} ETH</span></div>
+        <div className="kv"><span className="k">Free</span><span>{eth(m.balance, 5)} ETH</span></div>
+        <div className="kv"><span className="k">Fees to collect</span><span>{eth(m.book.fees, 5)} ETH{owner && m.book.fees > 0n && <> · <button className="link" disabled={busy} onClick={collect}>Collect</button></>}</span></div>
+      </div>
+      {owner && (
+        <div className="acts">
+          {!m.exiting && !m.listingPaused && !off && <button className={mode === 'add' ? 'btn' : 'btn sec'} onClick={() => open('add')}>Add ETH</button>}
+          <button className={mode === 'withdraw' ? 'btn' : 'btn sec'} onClick={() => open('withdraw')}>Withdraw</button>
         </div>
-
-        <div className="blk">
-          <div className="blk-head"><h2 className="h">ETH in the manager</h2><span className="total">{eth(m.book.nav, 5)} ETH</span></div>
-          <p className="desc">Everything the manager holds and what it's for.</p>
-          <div className="kvs">
-            <div className="kv"><span className="k">Listed packs, Shapes and backing</span><span>{eth(m.book.inListed, 5)} ETH</span></div>
-            {m.book.inBought > 0n && <div className="kv"><span className="k">Bought packs, waiting on keep or bid</span><span>{eth(m.book.inBought, 5)} ETH</span></div>}
-            {m.book.fees > 0n && <div className="kv"><span className="k">Draw fees at FWA, not yet collected</span><span>{eth(m.book.fees, 5)} ETH</span></div>}
-            <div className="kv"><span className="k">Not in packs</span><span>{eth(m.balance, 5)} ETH</span></div>
+      )}
+      {owner && mode === 'add' && (
+        <div>
+          <Amount label="Amount" value={amount} onChange={setAmount} unit="ETH" />
+          {extra && <p className="sum"><b>{packCount(extra)} more pack{plural(packCount(extra))}</b>{sizesOf(extra).length > 1 && ` (${mixText(extra)})`}</p>}
+          {addReason && <p className={`note${addReason === READING ? '' : ' error'}`} role="status">{addReason}</p>}
+          <div className="acts">
+            <button className="btn" disabled={busy || (total === 0 ? !value : !extra)} onClick={add}>
+              {total === 0 ? `Add ${amount || '0'} ETH` : extraCost !== undefined ? `Add ${eth(extraCost, 5)} ETH` : 'Add ETH'}
+            </button>
           </div>
-          <p className="foot">Withdrawn to date: {eth(m.withdrawn, 5)} ETH.</p>
         </div>
-      </section>
-    </main>
+      )}
+      {owner && mode === 'withdraw' && (
+        <div>
+          <div className="acts">
+            <div className="field" style={{ width: 220 }}><input aria-label="Withdraw amount" className="big" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" /><span className="u">ETH</span></div>
+            <button className="btn" disabled={busy || !value || value > m.balance} onClick={withdraw}>Withdraw {amount || '0'} ETH</button>
+          </div>
+          {value !== undefined && value > m.balance && <p className="note error" role="status">{eth(m.balance, 5)} ETH is free.</p>}
+          {value !== undefined && value > spare && value <= m.balance && !m.exiting && !m.listingPaused
+            && <p className="warn">More than {eth(spare, 5)} ETH leaves packs unbuilt or the keeper reserve short.</p>}
+          {left + m.book.bought > 0 && <p className="foot">The rest is in packs. <button className="link inline" onClick={() => open('exit')}>Withdraw everything</button></p>}
+        </div>
+      )}
+      {owner && mode === 'exit' && tx.sent !== 'Withdraw everything' && (
+        <div className="progress">
+          <h3 className="side-h">Withdraw everything</h3>
+          <p className="pd">Unlists your packs, redeems them for the ETH in their Shapes and sends all ETH to your wallet. Up to {exitMost} transactions. You pay the gas. Listing stays paused.</p>
+          {m.book.bought > 0 && <p className="note">{m.book.bought} picked pack{plural(m.book.bought)} return{m.book.bought === 1 ? 's' : ''} once FWA settles. Run this again then.</p>}
+          {m.exit.crownedUntil > 0n && <p className="note">Your top-ranked pack can leave FWA without its 1% fee from {crownTime}. Run this again then.</p>}
+          <div className="pacts">
+            <button className="btn sec" onClick={() => setMode(undefined)}>Cancel</button>
+            <button className="btn" disabled={busy} onClick={withdrawAll}>Confirm</button>
+          </div>
+        </div>
+      )}
+      {(tx.sent === 'Withdraw everything' || tx.sent === 'Add ETH') && tx.steps && (
+        <StepsPanel tx={tx} title={tx.sent} done={tx.sent === 'Add ETH' ? 'The new packs are funded.' : 'Everything that could leave is in your wallet.'}
+          onClose={() => { setMode(undefined); tx.reset(); }} />
+      )}
+      {owner && !m.exiting && (
+        <div>
+          <label className="toggle">
+            <span>Build new packs</span>
+            <input type="checkbox" role="switch" checked={!off} disabled={busy}
+              onChange={() => tx.send(off ? 'Turn on new builds' : 'Turn off new builds', [async () => tx.write({ ...M, functionName: 'setParams', args: [withBuilds(m.params, m.design, off), await configuration()] } as never)])} />
+          </label>
+          <p className="note">{off ? 'A pack a buyer keeps is not replaced; its ETH stays in the manager. Returned packs still relist.'
+            : 'Keepers build packs up to your counts and replace a pack a buyer keeps.'}</p>
+        </div>
+      )}
+    </>
   );
 }
 
-/** The Packs tab: the creation layout on a live manager. Saving deposits what building the new counts needs. */
-function EditPacks({ m, manager, tx, onDone }: { m: LiveManager; manager: Address; tx: ManagerTx; onDone: () => void }) {
+/** Everything an owner rarely needs: exact pack counts, lifetime results, exit and pack moves, the numbers. */
+function ManagerAdvanced({ m, manager, me, owner, tx }: { m: LiveManager; manager: Address; me: Address; owner: boolean; tx: ManagerTx }) {
+  return (
+    <div className="st solo">
+      {owner && (
+        <div className="grp">
+          <h2 className="h">Pack counts</h2>
+          <p className="desc">How many packs of each size the manager keeps listed. Lower counts stop new builds of that size. Packs already listed stay listed.</p>
+          <EditPacks key={String(m.design)} m={m} manager={manager} tx={tx} />
+        </div>
+      )}
+      <div className="grp">
+        <h2 className="h">Results</h2>
+        <p className="desc">Since the manager was created, through block {m.blockNumber.toLocaleString()}.</p>
+        <div className="kvs" style={{ marginTop: 20 }}>
+          <div className="kv"><span className="k">Kept by buyers, then rebuilt</span><span>{m.keeps}</span></div>
+          <div className="kv"><span className="k">Bid back, then relisted</span><span>{m.bids}</span></div>
+          <div className="kv"><span className="k">Draw fees earned</span><span>{eth(m.feesEarned, 5)} ETH</span></div>
+          <div className="kv"><span className="k">Paid to keepers</span><span>{eth(m.keeperPay, 5)} ETH</span></div>
+          <div className="kv"><span className="k">Withdrawn</span><span>{eth(m.withdrawn, 5)} ETH</span></div>
+          <div className="kv"><span className="k">FWA token rewards burned, not paid out</span><span>{eth(m.tokensBurned, 2)} FWA</span></div>
+        </div>
+      </div>
+      <ManagerSettings m={m} manager={manager} me={me} owner={owner} tx={tx} />
+    </div>
+  );
+}
+
+/** Exact pack counts on a live manager. Saving deposits what building the new counts needs. */
+function EditPacks({ m, manager, tx }: { m: LiveManager; manager: Address; tx: ManagerTx }) {
   const pub = usePublicClient();
   const saved = decodeMix(m.design);
   const start = sizesOf(saved).length ? saved : presetMix('small', 1);
-  const [draft, setDraft] = useState<{ style?: PackStyle; mix: PackMix }>({ mix: start });
-  const sizes = sizesOf(draft.mix);
+  const [draft, setDraft] = useState<PackMix>(start);
+  const sizes = sizesOf(draft);
   const costs = usePackCosts(sizes, m.params, String(m.mintFee));
-  const listedWeight = m.book.active.reduce((t, p) => t + weightOf(p.backing), 0n);
-  const view = mixView(draft.mix, m.pool, m.params.backingRatioBps, listedWeight);
-  const toBuild: PackMix = Object.fromEntries(sizes.map((u) => [u, Math.max(0, draft.mix[u] - (m.held[u] ?? 0))]));
+  const toBuild: PackMix = Object.fromEntries(sizes.map((u) => [u, Math.max(0, draft[u] - (m.held[u] ?? 0))]));
   const build = costs && !costs.error ? costParts(toBuild, costs.perPack)?.total : undefined;
   const needed = build === undefined ? undefined : build + m.params.reserve;
   const shortBy = needed !== undefined && needed > m.balance ? needed - m.balance : 0n;
-  const { design, mask } = packCount(draft.mix) ? encodeMix(draft.mix) : { design: 0n, mask: 0n };
+  const { design, mask } = packCount(draft) ? encodeMix(draft) : { design: 0n, mask: 0n };
   const changed = design !== m.design;
   const M = { address: manager, abi: packManagerAbi } as const;
   // The design sets counts; packUnitsMask must admit exactly the chosen sizes, so it changes with them when needed.
@@ -1209,37 +1010,29 @@ function EditPacks({ m, manager, tx, onDone }: { m: LiveManager; manager: Addres
   const maskChange = !off && mask !== m.params.packUnitsMask;
   const deposit = off ? 0n : shortBy;
   const actions = [changed && 'Save the pack counts', maskChange && 'allow the new pack sizes', changed && deposit > 0n && `deposit ${eth(deposit, 5)} ETH`].filter(Boolean) as string[];
-  const save = async () => {
+  const save = () => {
     const steps = [() => tx.write({ ...M, functionName: 'setDesign', args: [design] })];
     if (maskChange) steps.push(async () => tx.write({ ...M, functionName: 'setParams',
       args: [{ ...m.params, packUnitsMask: mask }, await pub!.readContract({ ...M, functionName: 'configurationHash' })] } as never));
     if (deposit > 0n) steps.push(() => tx.transfer(manager, deposit));
-    if (await tx.send('Save changes', steps)) onDone();
+    return tx.send('Save pack counts', steps);
   };
-  const figureEth = (w: bigint | undefined) => (w === undefined
-    ? <span className="figure-s muted">—</span>
-    : <span><span className="figure-s">{eth(w, 5)}</span><span className="unit">ETH</span></span>);
+  const figureEth = (w: bigint | undefined) => (w === undefined ? <span className="muted">—</span> : <span>{eth(w, 5)} ETH</span>);
   return (
-    <ManagerDesign fresh={false} style={draft.style} mix={draft.mix} onChange={(style, mix) => setDraft({ style, mix })} onReset={() => setDraft({ mix: start })}
-      view={view} note={changed ? 'Projected at the new counts.' : m.book.active.length < packCount(draft.mix) ? 'Projected: some packs not listed yet.' : undefined} error={costs?.error}
-      side={(
-        <div className="totals">
-          <div><span>Needed to build the target</span>{figureEth(needed)}</div>
-          <div><span>Available in the manager</span>{figureEth(m.balance)}</div>
-          {shortBy > 0n
-            ? <div><b>Deposited when you save</b>{figureEth(shortBy)}</div>
-            : <div><span>Above what's needed</span>{figureEth(needed === undefined ? undefined : m.balance - needed)}</div>}
-        </div>
-      )}
-      pin={(
-        <div className="pin">
-          <div className="pin-bar">
-            <span className="pin-price">{view ? <><b>{oneIn(view.any)}</b> draws</> : '–'}</span>
-            <button className="btn lg" disabled={!!tx.busy || !changed || !packCount(draft.mix)} onClick={save}>{tx.busy ? `${tx.busy}…` : 'Save changes'}</button>
-          </div>
-          {changed && <p className="note steps-note" style={{ marginTop: 10 }}>{actions.join(', ').replace(/^./, (c) => c.toUpperCase())}. Up to {actions.length} confirmation{actions.length === 1 ? '' : 's'} in your wallet.</p>}
-        </div>
-      )} />
+    <>
+      <div style={{ marginTop: 20 }}><HandCounts mix={draft} onChange={setDraft} /></div>
+      {costs?.error && <p className="note error" role="status">{costs.error}</p>}
+      <div className="kvs" style={{ marginTop: 20 }}>
+        <div className="kv"><span className="k">Needed to build these counts</span>{figureEth(needed)}</div>
+        <div className="kv"><span className="k">Free in the manager</span>{figureEth(m.balance)}</div>
+        {shortBy > 0n && <div className="kv"><span className="k">Deposited when you save</span>{figureEth(shortBy)}</div>}
+      </div>
+      <div className="acts" style={{ marginTop: 16 }}>
+        <button className="btn" disabled={!!tx.busy || !changed || !packCount(draft)} onClick={save}>Save pack counts</button>
+        {changed && <button className="link quiet" onClick={() => setDraft(start)}>Reset</button>}
+      </div>
+      {changed && <p className="note" style={{ marginTop: 10 }}>{actions.join(', ').replace(/^./, (c) => c.toUpperCase())}. Up to {actions.length} confirmation{actions.length === 1 ? '' : 's'} in your wallet.</p>}
+    </>
   );
 }
 
@@ -1284,18 +1077,15 @@ function StepsPanel({ tx, title, done, onClose }: { tx: ManagerTx; title: string
   </div>;
 }
 
-const SETTING_GROUPS: [string, string][] = [['general', 'General'], ['numbers', 'Numbers']];
 
-/** The Settings tab, as the community pool settings: an index and grouped rows. */
+/** Exit, pack moves and the manager's numbers, as grouped rows under Advanced. */
 function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manager: Address; me: Address; owner: boolean; tx: ManagerTx }) {
-  const [at, setAt] = useState('general');
   const [confirmExit, setConfirmExit] = useState(false);
   const busy = !!tx.busy;
-  // The multi-step action whose progress panel shows under its row, until the next action or Close.
-  const [running, setRunning] = useState<string>();
-  const run = (name: string, steps: TransactionStep[]) => { setRunning(name); return tx.send(name, steps); };
-  const panel = (name: string, done: string) => running === name && tx.steps
-    && <StepsPanel tx={tx} title={name} done={done} onClose={() => { setRunning(undefined); tx.reset(); }} />;
+  // A multi-step action's progress panel shows under its row until the next action or Close.
+  const run = (name: string, steps: TransactionStep[]) => tx.send(name, steps);
+  const panel = (name: string, done: string) => tx.sent === name && tx.steps
+    && <StepsPanel tx={tx} title={name} done={done} onClose={tx.reset} />;
   const control = (name: string, fn: string, args: unknown[]) => tx.send(name, [() => tx.write({ address: manager, abi: packManagerAbi, functionName: fn, args } as never)]);
   const pub = usePublicClient();
   // Backing as a multiple of pack value. Below 1.06x a keep loses money; above 1.09x FWA's token bid beats keeping (A9.10).
@@ -1341,18 +1131,13 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
   const importPlan = [!m.inWalletApproved && 'approve', 'import', !m.inWalletApproved && 'remove approval'].filter(Boolean) as string[];
   const plan = (xs: string[]) => `${xs.length} transaction${xs.length === 1 ? '' : 's'}: ${xs.join(', ')}.`;
   const crownTime = m.exit.crownedUntil ? new Date(Number(m.exit.crownedUntil) * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
-  const go = (id: string) => { setAt(id); document.getElementById(`set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   const budget = (cap: bigint, rate: bigint, now: bigint) => `${eth(now, 4)} of ${eth(cap, 3)} ETH · ${eth(rate, 3)} ETH a day`;
   const group = (id: string, title: string, desc: string, rows: ReactNode) => (
     <div className="grp" id={`set-${id}`}><h2 className="h">{title}</h2><p className="desc">{desc}</p>{rows}</div>
   );
   return (
-    <main className="page st">
-      <nav className="idx" aria-label="Settings sections">
-        {SETTING_GROUPS.map(([id, title]) => <button key={id} aria-current={at === id} onClick={() => go(id)}>{title}</button>)}
-      </nav>
-      <section>
-        {group('general', 'General', 'Whether the manager lists new packs, and taking everything back out.', <>
+    <>
+        {group('general', 'Exit and packs', 'Exit mode step by step, and moving packs between the manager and your wallet.', <>
           <SRow label="New listings" desc="Pausing stops new listings. Listed packs stay listed." value={m.listingPaused ? 'Paused' : 'On'}>
             <button className="btn sec" disabled={busy || !owner || m.exiting} onClick={() => control(m.listingPaused ? 'Resume listings' : 'Pause new listings', 'setListingPaused', [!m.listingPaused])}>{m.listingPaused ? 'Resume' : 'Pause'}</button>
           </SRow>
@@ -1361,7 +1146,7 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               ? <button className="btn sec" disabled={busy || !owner} onClick={() => run('Leave exit mode', [
                   ['Leave exit mode', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setExiting', args: [false] })],
                   ['Resume listings', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setListingPaused', args: [false] })],
-                ])}>{running === 'Leave exit mode' && busy ? `${tx.busy}…` : 'Leave exit and resume'}</button>
+                ])}>{tx.sent === 'Leave exit mode' && busy ? `${tx.busy}…` : 'Leave exit and resume'}</button>
               : confirmExit
                 ? <><button className="link quiet" onClick={() => setConfirmExit(false)}>Cancel</button><button className="btn sec" disabled={busy} onClick={() => { setConfirmExit(false); control('Start exit', 'setExiting', [true]); }}>Confirm exit</button></>
                 : <button className="btn sec" disabled={busy || !owner} onClick={() => setConfirmExit(true)}>Start exit</button>}
@@ -1384,7 +1169,7 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               ...(lowered !== undefined ? [['Lower pack counts', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'setDesign', args: [lowered] })] as TransactionStep] : []),
               ['Unlist packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'unlistForWithdrawal', args: [sendIds] })],
               ['Send packs', () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'withdrawPacks', args: [me, BigInt(n)] })],
-            ])}>{running === 'Send packs to your wallet' && busy ? 'Sending…' : `Send ${n} pack${n === 1 ? '' : 's'}`}</button>
+            ])}>{tx.sent === 'Send packs to your wallet' && busy ? 'Sending…' : `Send ${n} pack${n === 1 ? '' : 's'}`}</button>
             </div>
           </SRow>}
           {panel('Send packs to your wallet', 'The packs are in your wallet.')}
@@ -1392,7 +1177,7 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
             <button className="btn sec" disabled={busy || !owner || m.book.idle === 0} onClick={() => control('Withdraw packs', 'withdrawPacks', [me, BigInt(m.book.idle)])}>Withdraw packs</button>
           </SRow>
           {m.inWallet.length > 0 && <SRow label="Packs in your wallet" desc={`Moves packs from your wallet back into the manager, up to 16 per transaction. ${m.listingPaused || m.exiting ? 'They are listed once new listings resume.' : 'Keepers list them again.'}`} value={String(m.inWallet.length)} meta={plan(importPlan)}>
-            <button className="btn sec" disabled={busy || !owner} onClick={() => importPacks(importIds)}>{running === 'Import packs' && busy ? 'Importing…' : `Import ${importIds.length} pack${importIds.length === 1 ? '' : 's'}`}</button>
+            <button className="btn sec" disabled={busy || !owner} onClick={() => importPacks(importIds)}>{tx.sent === 'Import packs' && busy ? 'Importing…' : `Import ${importIds.length} pack${importIds.length === 1 ? '' : 's'}`}</button>
           </SRow>}
           {panel('Import packs', 'The packs are back in the manager.')}
         </>)}
@@ -1405,13 +1190,6 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
             </div>}
           </SRow>
           <SRow label="Operating reserve" value={`${eth(m.params.reserve, 5)} ETH`} />
-          <SRow label="Build new packs" desc={buildsOff(m.params)
-              ? 'Keepers only relist packs the manager holds: returned and imported packs. A pack a buyer keeps is not replaced; its ETH stays in the manager for you to withdraw.'
-              : 'Keepers mint Shapes into new packs up to your counts, and replace a pack a buyer keeps. Turn off to only relist packs the manager holds.'}
-            value={buildsOff(m.params) ? 'Off' : 'On'}>
-            {owner && <button className="btn sec" disabled={busy} onClick={() => saveParams(buildsOff(m.params) ? 'Turn on new builds' : 'Turn off new builds', withBuilds(m.params, m.design, buildsOff(m.params)))}>
-              {tx.busy?.startsWith('Turn ') ? 'Sending…' : buildsOff(m.params) ? 'Turn on' : 'Turn off'}</button>}
-          </SRow>
           <SRow label="Pack sizes allowed" value={buildsOff(m.params) ? 'None while new builds are off' : `${Array.from({ length: 31 }, (_, u) => u).filter((u) => (m.params.packUnitsMask >> BigInt(u)) & 1n).map((u) => (u / 100).toFixed(2)).join(', ')} ETH`} />
           <SRow label="Keeper budget" desc="Most the manager pays keepers. Refills daily. A higher gas ceiling spends it faster while gas is high." value={budget(m.params.routineCap, m.params.routineRate, m.budget)}
             meta="Up to 0.3 ETH, refilling up to 0.02 ETH a day. Raising it adds no ETH now: the budget refills at the daily rate.">
@@ -1434,7 +1212,6 @@ function ManagerSettings({ m, manager, me, owner, tx }: { m: LiveManager; manage
               args: [m.mintFee, await pub!.readContract({ address: manager, abi: packManagerAbi, functionName: 'configurationHash' })] } as never)])}>{tx.busy?.startsWith('Accept mint fee') ? 'Sending…' : `Accept ${eth(m.mintFee, 6)} ETH`}</button>}
           </SRow>
         </>)}
-      </section>
-    </main>
+    </>
   );
 }

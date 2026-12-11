@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Open a real mainnet PackManager in the app as its owner, with chosen chain reads patched, and screenshot it.
 //
-//   npm run preview:manager -- --manager 0x4316…6084 [--tab overview|packs|settings] [--patch fwa.unsettled=3]
+//   npm run preview:manager -- --manager 0x4316…6084 [--tab advanced] [--patch fwa.unsettled=3]
 //                              [--patch-for 8] [--out /tmp/shot] [--url http://localhost:5199] [--wait 20]
 //
 // Starts `vite --mode mainnet` (app/.env.mainnet) on a free port unless --url is given. The wallet is watch-only: it
@@ -23,7 +23,7 @@ const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i < 0 ? dflt : args[i + 1]; };
 const all = (name) => args.flatMap((a, i) => (a === `--${name}` ? [args[i + 1]] : []));
 const manager = opt('manager');
-if (!manager) { console.error('usage: npm run preview:manager -- --manager <address> [--tab settings] [--patch fwa.unsettled=3]'); process.exit(2); }
+if (!manager) { console.error('usage: npm run preview:manager -- --manager <address> [--tab advanced] [--patch fwa.unsettled=3]'); process.exit(2); }
 const tab = opt('tab', 'overview');
 const out = opt('out', `/tmp/preview-${manager.slice(2, 8)}`);
 const waitS = Number(opt('wait', '20'));
@@ -106,7 +106,7 @@ try {
     await page.getByText('Preview Wallet').first().click({ timeout: 10_000 });
   }
   await page.getByText('Your manager').first().waitFor({ timeout: 60_000 });
-  if (tab !== 'overview') await page.getByRole('button', { name: new RegExp(`^${tab}$`, 'i') }).first().click();
+  if (tab !== 'overview') await page.getByRole('button', { name: new RegExp(`^${tab}`, 'i') }).first().click();
   await page.waitForTimeout(waitS * 1000);
 
   const report = async (tag) => {

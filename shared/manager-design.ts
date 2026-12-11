@@ -46,6 +46,21 @@ export function scaleMix(m: PackMix, total: number): PackMix {
 
 export const presetMix = (style: PackStyle, total: number) => scaleMix(PACK_STYLES[style], total);
 
+/** The most packs in `base`'s proportions, up to `max`, whose cost fits `budget`. Undefined when not even one pack
+ *  fits or a size has no quote. `cost` rises with the pack count, so the first fit from the top is the largest. */
+export function fitMix(base: PackMix, budget: bigint, cost: (m: PackMix) => bigint | undefined, max = MAX_PACKS): PackMix | undefined {
+  for (let n = Math.min(max, MAX_PACKS); n >= 1; n--) {
+    const m = scaleMix(base, n);
+    const c = cost(m);
+    if (c !== undefined && c <= budget) return m;
+  }
+  return undefined;
+}
+
+/** Two mixes' counts added per size. */
+export const addMix = (a: PackMix, b: PackMix): PackMix =>
+  Object.fromEntries([...new Set([...sizesOf(a), ...sizesOf(b)])].map((u) => [u, (a[u] ?? 0) + (b[u] ?? 0)]));
+
 /** `PackAccount.design` and `packUnitsMask` for a mix. Throws on a size or count the contract refuses. */
 export function encodeMix(m: PackMix): { design: bigint; mask: bigint } {
   let design = 0n, mask = 0n;

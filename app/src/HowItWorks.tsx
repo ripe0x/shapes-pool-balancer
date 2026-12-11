@@ -226,7 +226,7 @@ export function HowItWorksMain() {
 
       <section className="hiw-sec">
         {sec('Listing with backing')}
-        <p className="hiw-p">Each pack is listed with backing of <b>{ratio}×</b> its value by default: a 0.03 ETH pack posts {eth(3n * 10n ** 16n * BigInt(p.backingRatioBps) / 10_000n, 4)} ETH. You can set 1.06× to 1.09× in Settings. Lower backing comes up more often; below 1.06× a kept pack loses money, and above 1.09× FWA's token bid pays a buyer more than keeping.</p>
+        <p className="hiw-p">Each pack is listed with backing of <b>{ratio}×</b> its value by default: a 0.03 ETH pack posts {eth(3n * 10n ** 16n * BigInt(p.backingRatioBps) / 10_000n, 4)} ETH. You can set 1.06× to 1.09× under Advanced. Lower backing comes up more often; below 1.06× a kept pack loses money, and above 1.09× FWA's token bid pays a buyer more than keeping.</p>
       </section>
 
       <section className="hiw-sec">
@@ -258,7 +258,7 @@ export function HowItWorksMain() {
           <li><b>Withdraw:</b> idle ETH and collected fees, at any time. Only you can withdraw; the factory that created the manager has no access.</li>
           <li><b>Mint fee:</b> if the Shapes mint fee rises above the one you accepted, building stops until you accept the new fee.</li>
           <li><b>Send packs to your wallet:</b> unlist packs and receive them as tokens.</li>
-          <li><b>Exit mode:</b> pauses listing. From Settings you unlist every pack and turn it into ETH, paying the gas. The top-ranked pack pays FWA a 1% fee to leave within 12 h of taking the top spot. A pack a buyer has drawn waits for FWA to settle it. Listing stays paused until you resume it.</li>
+          <li><b>Exit mode:</b> pauses listing. Withdraw everything unlists every pack and turns it into ETH; you pay the gas. The top-ranked pack pays FWA a 1% fee to leave within 12 h of taking the top spot. A pack a buyer has drawn waits for FWA to settle it. Listing stays paused until you resume it.</li>
         </ul>
       </section>
 
@@ -295,7 +295,7 @@ const MAIN_FAQ: [string, string][] = [
   ['Who controls my manager?', 'Only the wallet that created it. It can withdraw ETH and packs, change settings and hand ownership to another address. The factory that created it and the keepers cannot withdraw anything; keepers can only do the routine work they are paid for.'],
   ['Where do earnings come from?', "Draw fees: every draw's acquisition fee is split equally among all listings. A kept pack also returns its backing, less FWA's fee, for a pack that cost its value plus the mint fees. A bid costs the backing but returns the pack."],
   ['Can I lose money?', 'Yes. Mint fees, FWA fees, keeper pay and bids are costs, and a manager with few packs can be picked several times before it has earned much. Packs redeem for exactly their Shapes, so the ETH inside them is not at risk from price changes.'],
-  ['How do I get my ETH back?', 'Withdraw takes idle ETH at any time. Collect moves draw fees into the manager first. For the ETH in listed packs, use exit mode in Settings to unlist them and turn them into ETH, or send the packs to your wallet.'],
+  ['How do I get my ETH back?', 'Withdraw takes idle ETH at any time. Collect moves draw fees into the manager first. For the ETH in listed packs, Withdraw everything unlists them and turns them into ETH, or send the packs to your wallet under Advanced.'],
   ['What if gas is high?', 'Keepers wait until gas falls below the ceiling, and the page says so. Packs already listed keep earning. You can build and list yourself at any time and pay your own gas.'],
   ['Is the contract audited?', 'No professional audit. The contracts have been through adversarial security reviews and tests against a fork of Ethereum mainnet. Only deposit what you are comfortable with.'],
   ['What if the buyer never chooses?', 'After FWA\'s 1-hour settlement window, the manager settles it on the next keeper pass: it takes back the backing and the buyer gets the pack. If the pack is worth more than the backing, the manager takes the pack back instead and the buyer gets the ETH bid. Anyone can also settle it on FWA after the hour. The buyer can still choose until it is settled.'],

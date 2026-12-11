@@ -396,6 +396,8 @@ export function useTx(onDone: () => void) {
   const [hash, setHash] = useState<Hash>();
   // Each step of the current or latest `send`: next, in the wallet, submitted, done, skipped (nothing to send) or failed.
   const [steps, setSteps] = useState<StepState[]>();
+  // The label of the current or latest `send`, so a progress panel shows only for the action it belongs to.
+  const [sent, setSent] = useState<string>();
   const stepIndex = useRef(-1);
   const markStep = (k: number, patch: Partial<StepState>) => setSteps((xs) => xs?.map((x, i) => (i === k ? { ...x, ...patch } : x)));
   // The last failure, readable right after `send` resolves (state updates land a render later).
@@ -404,6 +406,7 @@ export function useTx(onDone: () => void) {
   const send = async (label: string, calls: Step[], confirmationTimeout?: number) => {
     let current = label;
     setBusy(label);
+    setSent(label);
     setMsg(undefined);
     setHash(undefined);
     setSteps(calls.map((c) => ({ label: Array.isArray(c) ? c[0] : label, state: 'next' })));
@@ -433,8 +436,8 @@ export function useTx(onDone: () => void) {
       onDone();
     }
   };
-  const reset = () => { setMsg(undefined); setSteps(undefined); setHash(undefined); };
-  return { send, busy, msg, hash, steps, reset, write, transfer, failure };
+  const reset = () => { setMsg(undefined); setSteps(undefined); setHash(undefined); setSent(undefined); };
+  return { send, busy, msg, hash, steps, sent, reset, write, transfer, failure };
 }
 
 /** A step of a `send`, as the progress panel shows it. `declined`: the wallet refused it (nothing was submitted). */

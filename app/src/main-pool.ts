@@ -355,11 +355,11 @@ export function collectCalls(book: { positions: { id: bigint; state: number; fee
 /** `target`: packs below the owner's counts and the ETH short of building them with the reserve, when counts are set. */
 export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'edge' | 'book' | 'balance' | 'params' | 'mintFee' | 'baseFee'>, cost: bigint | undefined,
   target?: { missing: number; short: bigint }) {
-  if (m.exiting) return { head: 'Exiting.', body: 'Listing is paused. Unlist your packs and turn them into ETH in Settings.' };
+  if (m.exiting) return { head: 'Exiting.', body: 'Listing is paused while your packs are withdrawn.' };
   if (m.listingPaused) return { head: 'Listing paused.', body: 'Listed packs stay listed. New packs are not built.' };
   const off = buildsOff(m.params);
   if (!off && m.mintFee > m.params.acceptedMintFee) {
-    return { head: 'Building stopped.', body: `The Shapes mint fee rose to ${trim(m.mintFee)} ETH. Accept it in Settings to build new packs.` };
+    return { head: 'Building stopped.', body: `The Shapes mint fee rose to ${trim(m.mintFee)} ETH. Accept it to build new packs.` };
   }
   if (!off && !m.edge[2]) return { head: 'New investment paused.', body: "FWA conditions don't allow new packs right now. Withdrawals still work." };
   const work = m.book.idle > 0 || (target?.missing ?? 0) > 0;
@@ -379,8 +379,8 @@ export function managerStatus(m: Pick<Manager, 'exiting' | 'listingPaused' | 'ed
   if (target && target.missing > 0) {
     const packs = `${target.missing} pack${target.missing === 1 ? '' : 's'}`;
     return target.short > 0n
-      ? { head: 'Not enough ETH.', body: `${packs} in your target ${target.missing === 1 ? "isn't" : "aren't"} built. Add ${trim(target.short)} ETH or lower the counts.`, short: target.short }
-      : { head: 'Building.', body: `${packs} in your target ${target.missing === 1 ? 'is' : 'are'} funded and wait for the next keeper run.` };
+      ? { head: 'Not enough ETH.', body: `${packs} ${target.missing === 1 ? "isn't" : "aren't"} built. Add ${trim(target.short)} ETH or lower the counts.`, short: target.short }
+      : { head: 'Building.', body: `${packs} ${target.missing === 1 ? 'is' : 'are'} funded and wait for the next keeper run.` };
   }
   return { head: 'Listing.', body: `${m.book.listed} pack${m.book.listed === 1 ? '' : 's'} on FWA's main pool. Nothing needs attention.` };
 }
