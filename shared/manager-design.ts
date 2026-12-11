@@ -8,8 +8,8 @@
 export const MIN_UNITS = 3;
 export const MAX_UNITS = 30;
 export const MAX_PER_SIZE = 255;
-/** The pack-count control's top. */
-export const MAX_PACKS = 100;
+/** The pack-count control's top. A mix reaches it only if no size passes MAX_PER_SIZE (see mixCapacity). */
+export const MAX_PACKS = 1000;
 
 /** Units -> pack count. Sizes without packs are absent or 0. */
 export type PackMix = Record<number, number>;
@@ -33,15 +33,31 @@ export const sizesOf = (m: PackMix) => Object.keys(m).map(Number).filter((u) => 
  * exactly; ties go to the smaller size.
  */
 export function scaleMix(m: PackMix, total: number): PackMix {
+  if (!sizesOf(m).length) return presetMix('small', total);
+  return Object.fromEntries(Object.entries(scaled(m, total)).map(([u, c]) => [u, Math.min(MAX_PER_SIZE, c)]));
+}
+
+/** `m` scaled to `total` before the per-size limit. */
+function scaled(m: PackMix, total: number): PackMix {
   const sizes = sizesOf(m);
-  if (!sizes.length) return presetMix('small', total);
   const sum = packCount(m);
   const n = Math.max(1, Math.min(MAX_PACKS, Math.floor(total)));
   const mix: PackMix = {};
   for (const u of sizes) mix[u] = Math.floor((n * m[u]) / sum);
   const rest = sizes.map((u) => ({ u, r: (n * m[u]) % sum })).sort((a, b) => b.r - a.r || a.u - b.u);
   for (let i = 0; packCount(mix) < n; i++) mix[rest[i % rest.length].u]++;
-  return Object.fromEntries(Object.entries(mix).filter(([, c]) => c > 0).map(([u, c]) => [u, Math.min(MAX_PER_SIZE, c)]));
+  return Object.fromEntries(Object.entries(mix).filter(([, c]) => c > 0));
+}
+
+/** The most packs `m` scales to with every size within MAX_PER_SIZE, at most MAX_PACKS: 255 for one size, more as
+ *  the mix spreads over sizes. Scaling past it would cap a size and fall short of the total asked for. */
+export function mixCapacity(m: PackMix): number {
+  if (!sizesOf(m).length) return MAX_PER_SIZE;
+  const sum = packCount(m);
+  // Proportional bound, then step down past any rounding that puts one size over the limit.
+  let n = Math.min(MAX_PACKS, ...sizesOf(m).map((u) => Math.floor((MAX_PER_SIZE * sum) / m[u])));
+  while (n > 1 && Object.values(scaled(m, n)).some((c) => c > MAX_PER_SIZE)) n--;
+  return n;
 }
 
 export const presetMix = (style: PackStyle, total: number) => scaleMix(PACK_STYLES[style], total);

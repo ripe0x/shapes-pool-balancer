@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeMix, encodeMix, fundingFor, packCount, presetMix, scaleMix } from './manager-design';
+import { MAX_PACKS, MAX_PER_SIZE, PACK_STYLES, decodeMix, encodeMix, fundingFor, mixCapacity, packCount, presetMix, scaleMix } from './manager-design';
 
 describe('manager pack mix', () => {
   it('a preset sums to the chosen pack count', () => {
@@ -24,5 +24,23 @@ describe('manager pack mix', () => {
   it('funding adds each pack and the reserve once', () => {
     expect(fundingFor({ 3: 2, 10: 1 }, { 3: 10n, 10: 30n }, 6n)).toBe(56n);
     expect(fundingFor({ 5: 1 }, { 3: 10n }, 6n)).toBeUndefined();
+  });
+});
+
+describe('pack count capacity', () => {
+  it('tops out at 255 for one size and spreads further over several', () => {
+    expect(mixCapacity(PACK_STYLES.small)).toBe(MAX_PER_SIZE);
+    expect(mixCapacity(PACK_STYLES.large)).toBe(MAX_PER_SIZE);
+    expect(mixCapacity(PACK_STYLES.balanced)).toBe(510);
+    expect(mixCapacity({ 3: 1, 4: 1, 5: 1, 6: 1 })).toBe(MAX_PACKS);
+  });
+  it('scales to exactly the capacity with every size encodable', () => {
+    for (const m of [PACK_STYLES.small, PACK_STYLES.balanced, { 3: 3, 10: 1 }, { 3: 1, 4: 1, 5: 1, 6: 1 }, { 3: 7, 5: 3, 20: 2 }]) {
+      const c = mixCapacity(m);
+      const mix = scaleMix(m, c);
+      expect(packCount(mix)).toBe(c);
+      expect(() => encodeMix(mix)).not.toThrow();
+      expect(decodeMix(encodeMix(mix).design)).toEqual(mix);
+    }
   });
 });
