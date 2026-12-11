@@ -13,7 +13,7 @@ import { SRow } from './PoolSettings';
 import { weightOf } from '../../shared/planner';
 import { shapesAbi } from '../../shared/abi';
 import {
-  HAND_SIZES, MAX_PACKS, MAX_PER_SIZE, backingOf, decodeMix, encodeMix, mixText, packCount, presetMix, scaleMix, shareOf, sizeLabel, sizesOf,
+  HAND_SIZES, MAX_PACKS, MAX_PER_SIZE, PACK_STYLES, mixCapacity, backingOf, decodeMix, encodeMix, mixText, packCount, presetMix, scaleMix, shareOf, sizeLabel, sizesOf,
   type PackMix, type PackStyle,
 } from '../../shared/manager-design';
 import {
@@ -580,7 +580,15 @@ function PackDesigner({ style, mix, view, onChange }: { style?: PackStyle; mix: 
   const [byHand, setByHand] = useState(false);
   const total = packCount(mix);
   const choose = (st: PackStyle) => onChange(st, presetMix(st, total));
-  const setTotal = (n: number) => onChange(style, style ? presetMix(style, n) : scaleMix(mix, n));
+  // The most packs this mix holds: each size is at most MAX_PER_SIZE on chain, so one size tops out at 255.
+  const capacity = mixCapacity(style ? PACK_STYLES[style] : mix);
+  const setTotal = (n: number) => {
+    if (!Number.isFinite(n)) return;
+    const c = Math.max(1, Math.min(capacity, Math.floor(n)));
+    onChange(style, style ? presetMix(style, c) : scaleMix(mix, c));
+  };
+  // Typed counts apply as entered and clamp on blur, so a half-typed number is not overwritten mid-entry.
+  const [typed, setTyped] = useState<string>();
   const setCountAt = (u: number, n: number) => {
     const next = { ...mix, [u]: Math.max(0, Math.min(MAX_PER_SIZE, n)) };
     if (!next[u]) delete next[u];
@@ -621,10 +629,17 @@ function PackDesigner({ style, mix, view, onChange }: { style?: PackStyle; mix: 
         )}
       </div>
       <div className="rule">
-        <div className="ctl-row"><label className="ctl" htmlFor="packs">Number of packs</label><span className="big-v">{total}</span></div>
+        <div className="ctl-row"><label className="ctl" htmlFor="packs">Number of packs</label>
+          <input className="big-v count-in" aria-label="Number of packs, typed" type="number" inputMode="numeric" min={1} max={capacity} step={1}
+            value={typed ?? String(total)}
+            onChange={(e) => { setTyped(e.target.value); const n = Number(e.target.value); if (e.target.value !== '' && n >= 1) setTotal(n); }}
+            onBlur={() => setTyped(undefined)}
+            onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} /></div>
         <input id="packs" type="range" min={1} max={MAX_PACKS} step={1} value={Math.max(1, total)} aria-valuetext={`${total} packs`}
           onChange={(e) => setTotal(Number(e.target.value))} />
-        <p className="note">More packs come up more often. With one pack the result is mostly luck.</p>
+        <p className="note">{total >= capacity && capacity < MAX_PACKS
+          ? `At most ${MAX_PER_SIZE} packs of one size, so this mix tops out at ${capacity}. For more, ${style === 'small' || style === 'large' ? 'choose Balanced or ' : ''}add sizes by hand.`
+          : 'More packs come up more often. With one pack the result is mostly luck.'}</p>
       </div>
     </>
   );

@@ -766,3 +766,7 @@ input[type="range"]::-moz-range-progress { height: 2px; background: var(--ink); 
   .ps.pend .pst { grid-column: 2; margin-top: 2px; }
 }
 .link.inline { font-size: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; white-space: normal; }
+/* Pack count typed in place: the big value, editable. Spinners hidden; the slider sits right below. */
+.count-in { width: 5.5ch; padding: 0 2px; border: 0; border-bottom: 1px dashed var(--ink-3); background: transparent; color: inherit; font-family: inherit; text-align: right; -moz-appearance: textfield; appearance: textfield; }
+.count-in::-webkit-outer-spin-button, .count-in::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.count-in:focus { outline: none; border-bottom: 1px solid currentColor; }
