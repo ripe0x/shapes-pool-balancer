@@ -766,3 +766,19 @@ input[type="range"]::-moz-range-progress { height: 2px; background: var(--ink); 
   .ps.pend .pst { grid-column: 2; margin-top: 2px; }
 }
 .link.inline { font-size: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; white-space: normal; }
+
+/* Personal manager on one screen */
+.mgr { max-width: 760px; }
+.mgr > * + * { margin-top: 28px; }
+.mgr .sum { font-size: 15px; line-height: 1.5; color: var(--ink-2); }
+.mgr .sum b { color: var(--ink); }
+.mgr .pbar + .sum { margin-top: 10px; }
+.mgr .acts { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.mgr > div:not(.acts):not(.kvs):not(.tiles) > * + * { margin-top: 12px; }
+.mgr .note.error { color: var(--error); }
+.mgr .toggle { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); font-size: 15px; font-weight: 600; cursor: pointer; }
+.mgr .toggle input { width: 20px; height: 20px; accent-color: var(--ink); cursor: pointer; }
+.mgr .toggle input:disabled { cursor: not-allowed; }
+.mgr .st.solo { display: block; margin-top: 32px; }
+.mgr .st.solo .srow { grid-template-columns: minmax(0, 1fr) 240px; }
+@media (max-width: 640px) { .mgr .st.solo .srow { grid-template-columns: 1fr; } .mgr .st.solo .srow .ctl-col { align-items: flex-start; text-align: left; } }
