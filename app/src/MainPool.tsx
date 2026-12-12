@@ -635,7 +635,7 @@ function PackDesigner({ style, mix, view, onChange }: { style?: PackStyle; mix: 
             onChange={(e) => { setTyped(e.target.value); const n = Number(e.target.value); if (e.target.value !== '' && n >= 1) setTotal(n); }}
             onBlur={() => setTyped(undefined)}
             onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} /></div>
-        <input id="packs" type="range" min={1} max={MAX_PACKS} step={1} value={Math.max(1, total)} aria-valuetext={`${total} packs`}
+        <input id="packs" type="range" min={1} max={Math.max(capacity, total, 1)} step={1} value={Math.max(1, total)} aria-valuetext={`${total} packs`}
           onChange={(e) => setTotal(Number(e.target.value))} />
         <p className="note">{total >= capacity && capacity < MAX_PACKS
           ? `At most ${MAX_PER_SIZE} packs of one size, so this mix tops out at ${capacity}. For more, ${style === 'small' || style === 'large' ? 'choose Balanced or ' : ''}add sizes by hand.`
