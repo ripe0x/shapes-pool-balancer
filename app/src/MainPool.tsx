@@ -1180,7 +1180,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
             <div className="kv"><span className="k">Draw fees at FWA, not yet collected</span><span>{eth(m.book.fees, 5)} ETH</span></div>
           </div>}
           {owner && m.book.fees > 0n && <div className="acts">
-            <button className="btn sec" disabled={!!tx.busy} onClick={() => tx.send(`Collect ${eth(m.book.fees, 5)} ETH`, collectCalls(m.book).map((ids) => () => tx.write({ address: manager, abi: packManagerAbi, functionName: 'harvest', args: [ids, 0n] })))}>Collect {eth(m.book.fees, 5)} ETH</button>
+            <button className="btn sec" disabled={!!tx.busy} onClick={() => tx.sendBatch(`Collect ${eth(m.book.fees, 5)} ETH`, collectCalls(m.book).map((ids) => ({ address: manager, abi: packManagerAbi, functionName: 'harvest', args: [ids, 0n] })))}>Collect {eth(m.book.fees, 5)} ETH</button>
           </div>}
           <p className="foot">ETH in listed packs comes back when they are picked, or through exit mode in Settings.{m.book.fees > 0n ? ' Collected fees join the ETH you can withdraw.' : ''}</p>
         </div>

@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAccount, useConnect, usePublicClient, useSendTransaction, useWriteContract } from 'wagmi';
+import { useAccount, useConfig, useConnect, usePublicClient, useSendCalls, useSendTransaction, useWriteContract } from 'wagmi';
+import { getCapabilities, waitForCallsStatus } from '@wagmi/core';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { formatEther, formatGwei, getAddress, parseAbi, parseAbiItem, parseEther, type Address, type Hash, type Hex } from 'viem';
 import { normalize } from 'viem/ens';
@@ -433,9 +434,56 @@ export function useTx(onDone: () => void) {
       onDone();
     }
   };
+  const config = useConfig();
+  const { sendCallsAsync } = useSendCalls();
+  /** Whether the connected wallet sends several calls as one atomic transaction (EIP-5792 `atomic`: supported, or
+   *  ready after a one-time account upgrade the wallet asks for). Any error or other answer means no. */
+  const canBatch = async () => {
+    try {
+      const caps = await getCapabilities(config, { account: address, chainId: chain.id }) as { atomic?: { status?: string } };
+      return caps.atomic?.status === 'supported' || caps.atomic?.status === 'ready';
+    } catch { return false; }
+  };
+  /** Several contract calls with one wallet confirmation when the wallet batches atomically; otherwise one
+   *  confirmation per call through `send`. Each call is simulated first, so a revert is named before the wallet opens. */
+  const sendBatch = async (label: string, calls: BatchCall[], confirmationTimeout = 180_000) => {
+    if (calls.length < 2 || !(await canBatch())) {
+      return send(label, calls.map((c, i) => [calls.length > 1 ? `${label} (${i + 1} of ${calls.length})` : label, () => write(c as never)] as Step));
+    }
+    setBusy(label);
+    setMsg(undefined);
+    setHash(undefined);
+    setSteps([{ label: `${label}: ${calls.length} calls, one confirmation`, state: 'wallet' }]);
+    stepIndex.current = 0;
+    try {
+      for (const c of calls) await pub!.simulateContract({ ...c, account: address } as never);
+      const { id } = await sendCallsAsync({ calls: calls.map((c) => ({ to: c.address, abi: c.abi, functionName: c.functionName, args: c.args })) as never, forceAtomic: true });
+      markStep(0, { state: 'submitted' });
+      const result = await waitForCallsStatus(config, { id, timeout: confirmationTimeout });
+      const last = result.receipts?.at(-1)?.transactionHash;
+      if (last) { setHash(last); markStep(0, { hash: last }); }
+      if (result.status !== 'success') throw new Error('The bundled transaction did not succeed');
+      markStep(0, { state: 'done' });
+      setMsg({ ok: true, text: `${label}: confirmed` });
+      failure.current = undefined;
+      return true;
+    } catch (e) {
+      failure.current = `${label}: ${explain(e)}`;
+      console.error(`[tx] ${failure.current}`, e);
+      markStep(0, { state: 'failed', declined: creationNotSubmitted(e), error: explain(e) });
+      setMsg({ ok: false, text: failure.current });
+      return false;
+    } finally {
+      setBusy(undefined);
+      onDone();
+    }
+  };
   const reset = () => { setMsg(undefined); setSteps(undefined); setHash(undefined); };
-  return { send, busy, msg, hash, steps, reset, write, transfer, failure };
+  return { send, sendBatch, canBatch, busy, msg, hash, steps, reset, write, transfer, failure };
 }
+
+/** One contract call of a `sendBatch`. */
+export type BatchCall = { address: Address; abi: readonly unknown[]; functionName: string; args: readonly unknown[] };
 
 /** A step of a `send`, as the progress panel shows it. `declined`: the wallet refused it (nothing was submitted). */
 type StepState = { label: string; state: 'next' | 'wallet' | 'submitted' | 'done' | 'skipped' | 'failed'; hash?: Hash; declined?: boolean; error?: string };
