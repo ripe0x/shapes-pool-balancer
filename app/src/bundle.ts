@@ -11,3 +11,13 @@ export function bundleByGas<T>(calls: T[], gas: bigint[], limit: bigint): T[][] 
   });
   return out;
 }
+
+/** Rough harvest gas from the listing count, fitted to mainnet estimates (1 listing 149,836; 16 listings 928,811).
+ *  Only for the label; sending estimates each call exactly. */
+export const harvestGas = (listings: number) => 100_000n + 52_000n * BigInt(listings);
+/** Wallet confirmations a collect of these harvest batches takes: bundles when the wallet batches, else one per call. */
+export function collectConfirmations(batches: bigint[][], batching: boolean) {
+  const calls = batches.length;
+  if (!batching || calls < 2) return calls;
+  return bundleByGas(batches, batches.map((b) => harvestGas(b.length)), BUNDLE_GAS).length;
+}

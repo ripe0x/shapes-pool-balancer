@@ -8,6 +8,7 @@ import { chain } from './chain';
 import { explain } from './errors';
 import { creationNotSubmitted } from './creation';
 import { createLatestRefresh } from './refresh';
+import { collectConfirmations } from './bundle';
 import { InventoryGrid, SHADES, TxLine, eth, oneIn, pctOf, short, txUrl, useTx, type InvItem } from './App';
 import { SRow } from './PoolSettings';
 import { weightOf } from '../../shared/planner';
@@ -1055,6 +1056,29 @@ function ManagerStatus({ m, cost }: { m: LiveManager; cost?: bigint }) {
   return <div className="status" role="status"><span><b>{st.head}</b> {st.body}</span></div>;
 }
 
+/** How many wallet confirmations Collect takes: harvests are capped at 16 listings each, and a wallet that batches
+ *  (EIP-5792 atomic) bundles them. */
+function CollectCount({ m, tx, me }: { m: LiveManager; tx: ManagerTx; me: Address }) {
+  const [batching, setBatching] = useState<boolean>();
+  const { connector } = useAccount();
+  useEffect(() => {
+    let live = true;
+    setBatching(undefined);
+    tx.canBatch().then((b) => { if (live) setBatching(b); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [me, connector?.uid]);
+  const batches = collectCalls(m.book);
+  const calls = batches.length;
+  if (batching === undefined) return null;
+  const confirms = collectConfirmations(batches, batching);
+  const plural = (n: number) => `${n} confirmation${n === 1 ? '' : 's'}`;
+  const text = calls === 1 ? '1 confirmation'
+    : batching ? `${plural(confirms)} (${calls} batches of up to 16 listings, bundled)`
+    : `${plural(calls)}, one per 16 listings`;
+  return <span className="note collect-count">{text}</span>;
+}
+
 function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager; manager: Address; me: Address; owner: boolean; tx: ManagerTx; setTab: (t: ManagerTab) => void }) {
   const [mode, setMode] = useState<'deposit' | 'claim'>();
   const [amount, setAmount] = useState('');
@@ -1181,6 +1205,7 @@ function ManagerOverview({ m, manager, me, owner, tx, setTab }: { m: LiveManager
           </div>}
           {owner && m.book.fees > 0n && <div className="acts">
             <button className="btn sec" disabled={!!tx.busy} onClick={() => tx.sendBatch(`Collect ${eth(m.book.fees, 5)} ETH`, collectCalls(m.book).map((ids) => ({ address: manager, abi: packManagerAbi, functionName: 'harvest', args: [ids, 0n] })))}>Collect {eth(m.book.fees, 5)} ETH</button>
+            <CollectCount m={m} tx={tx} me={me} />
           </div>}
           <p className="foot">ETH in listed packs comes back when they are picked, or through exit mode in Settings.{m.book.fees > 0n ? ' Collected fees join the ETH you can withdraw.' : ''}</p>
         </div>

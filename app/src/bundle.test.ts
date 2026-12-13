@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUNDLE_GAS, bundleByGas } from './bundle';
+import { BUNDLE_GAS, bundleByGas, collectConfirmations } from './bundle';
 
 describe('bundleByGas', () => {
   it('keeps a manager-sized collect in one bundle', () => {
@@ -16,4 +16,11 @@ describe('bundleByGas', () => {
   it('gives an oversized call its own bundle', () => {
     expect(bundleByGas(['a', 'b', 'c'], [1n, 20n, 1n], 10n)).toEqual([['a'], ['b'], ['c']]);
   });
+});
+
+describe('collectConfirmations', () => {
+  const batches = (n: number) => Array.from({ length: n }, () => Array(16).fill(1n));
+  it('is one per call without batching', () => expect(collectConfirmations(batches(9), false)).toBe(9));
+  it('is one for a manager-sized collect with batching', () => expect(collectConfirmations(batches(9), true)).toBe(1));
+  it('splits past the bundle gas', () => expect(collectConfirmations(batches(25), true)).toBe(3));
 });
