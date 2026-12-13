@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccount, useConfig, useConnect, usePublicClient, useSendCalls, useSendTransaction, useWriteContract } from 'wagmi';
 import { getCapabilities, waitForCallsStatus } from '@wagmi/core';
+import { BUNDLE_GAS, bundleByGas } from './bundle';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { formatEther, formatGwei, getAddress, parseAbi, parseAbiItem, parseEther, type Address, type Hash, type Hex } from 'viem';
 import { normalize } from 'viem/ens';
@@ -444,8 +445,10 @@ export function useTx(onDone: () => void) {
       return caps.atomic?.status === 'supported' || caps.atomic?.status === 'ready';
     } catch { return false; }
   };
-  /** Several contract calls with one wallet confirmation when the wallet batches atomically; otherwise one
-   *  confirmation per call through `send`. Each call is simulated first, so a revert is named before the wallet opens. */
+  /** Several contract calls with as few wallet confirmations as possible. A wallet that batches atomically gets them
+   *  bundled, each bundle under BUNDLE_GAS (one bundle is one transaction, and EIP-7825 caps a transaction at 16,777,216
+   *  gas); any other wallet gets one confirmation per call through `send`. Every call is estimated (and so simulated)
+   *  first, so a revert is named before the wallet opens. */
   const sendBatch = async (label: string, calls: BatchCall[], confirmationTimeout = 180_000) => {
     if (calls.length < 2 || !(await canBatch())) {
       return send(label, calls.map((c, i) => [calls.length > 1 ? `${label} (${i + 1} of ${calls.length})` : label, () => write(c as never)] as Step));
@@ -453,24 +456,31 @@ export function useTx(onDone: () => void) {
     setBusy(label);
     setMsg(undefined);
     setHash(undefined);
-    setSteps([{ label: `${label}: ${calls.length} calls, one confirmation`, state: 'wallet' }]);
+    setSteps([{ label: `${label}: checking`, state: 'wallet' }]);
     stepIndex.current = 0;
     try {
-      for (const c of calls) await pub!.simulateContract({ ...c, account: address } as never);
-      const { id } = await sendCallsAsync({ calls: calls.map((c) => ({ to: c.address, abi: c.abi, functionName: c.functionName, args: c.args })) as never, forceAtomic: true });
-      markStep(0, { state: 'submitted' });
-      const result = await waitForCallsStatus(config, { id, timeout: confirmationTimeout });
-      const last = result.receipts?.at(-1)?.transactionHash;
-      if (last) { setHash(last); markStep(0, { hash: last }); }
-      if (result.status !== 'success') throw new Error('The bundled transaction did not succeed');
-      markStep(0, { state: 'done' });
+      const gas = await Promise.all(calls.map((c) => pub!.estimateContractGas({ ...c, account: address } as never)));
+      const bundles = bundleByGas(calls, gas, BUNDLE_GAS);
+      const name = (i: number) => bundles.length > 1 ? `${label} (${i + 1} of ${bundles.length})` : label;
+      setSteps(bundles.map((b, i) => ({ label: `${name(i)}: ${b.length} call${b.length > 1 ? 's' : ''}, one confirmation`, state: 'wallet' })));
+      for (let i = 0; i < bundles.length; i++) {
+        stepIndex.current = i;
+        markStep(i, { state: 'wallet' });
+        const { id } = await sendCallsAsync({ calls: bundles[i].map((c) => ({ to: c.address, abi: c.abi, functionName: c.functionName, args: c.args })) as never, forceAtomic: true });
+        markStep(i, { state: 'submitted' });
+        const result = await waitForCallsStatus(config, { id, timeout: confirmationTimeout });
+        const last = result.receipts?.at(-1)?.transactionHash;
+        if (last) { setHash(last); markStep(i, { hash: last }); }
+        if (result.status !== 'success') throw new Error('The bundled transaction did not succeed');
+        markStep(i, { state: 'done' });
+      }
       setMsg({ ok: true, text: `${label}: confirmed` });
       failure.current = undefined;
       return true;
     } catch (e) {
       failure.current = `${label}: ${explain(e)}`;
       console.error(`[tx] ${failure.current}`, e);
-      markStep(0, { state: 'failed', declined: creationNotSubmitted(e), error: explain(e) });
+      markStep(stepIndex.current, { state: 'failed', declined: creationNotSubmitted(e), error: explain(e) });
       setMsg({ ok: false, text: failure.current });
       return false;
     } finally {
